@@ -1,241 +1,201 @@
-# Pi Sandbox Build — Working Spec v0.1
+# Documentation Rewrite — pi-sandbox-build
 
-## Goal
+## Output Files
 
-Build a **single-agent sandbox** (`pi-code-agent`) that is:
+### 1. `docs/decisions.md` — CREATE
 
-- easy to understand
-- fast to assemble from the CLI
-- reproducible
-- minimally coupled to upstream
-- small enough to debug without reverse engineering the full framework
+```markdown
+# Architectural Decisions — pi-sandbox-build
 
-## What the upstream repo is telling us
+## Decision 1: Proxy Policy Loading via `render-policy`
 
-The maintainer repo is not “just Dockerfiles.” It is a layered system with:
+- **Decision**: `entrypoint.sh` runs `render-policy`; its output becomes `POLICY_PATH`; `enforcer.py` reads only that rendered path.
+- **Rationale**: Enables layered policy composition (shared + agent + devcontainer) at runtime.
+- **Status**: confirmed-live
 
-- Go CLI
-- image layers
-- templates
-- generated runtime files
-- proxy enforcement
-- tests and docs
+## Decision 2: Agent-Specific Policy Layering via `AGENTBOX_ACTIVE_AGENT`
 
-The repo guidance says current behavior should be read in this order: `internal/` and `images/` first, then tests, then docs. It also says generated runtime files live under `.agent-sandbox/`, while templates are the source of truth for generated files. New agent support normally touches runtime code, image directories, templates, docs, and workflows.
+- **Decision**: `AGENTBOX_ACTIVE_AGENT=pi` (set in `compose/agent.pi.yml`) forces the layered render branch, reading three paths under `/etc/agent-sandbox/policy/`: shared (`user.policy.yaml`), agent (`user.agent.policy.yaml`), devcontainer (unmounted). Plus a baseline `pi`-service expansion yielding zero hosts.
+- **Rationale**: Isolates agent-specific policy from shared policy; allows per-agent overrides.
+- **Status**: confirmed-live
 
-The sandbox itself is deliberately locked down: outbound traffic goes through a proxy, direct outbound is blocked, and the read-only `.agent-sandbox/` directory is where the effective runtime constraints are described.
+## Decision 3: Orphaned Policy Files
 
-## Main recommendation
+- **Decision**: `images/proxy/policy.yaml` (mounted to `/etc/mitmproxy/policy.yaml`) and `policy/policy.yaml` (root) are dead/orphaned at runtime.
+- **Rationale**: `render-policy` does not read these paths; only the layered paths under `/etc/agent-sandbox/policy/` are live.
+- **Status**: confirmed-dead
 
-Do **not** rebuild the full upstream framework.
+## Decision 4: Live Policy File
 
-Use a **single-agent vertical slice**:
+- **Decision**: The only live policy file is `policy/user.agent.pi.policy.yaml`.
+- **Rationale**: Verified by arithmetic: `ROADMAP.md`'s "11 hosts loaded" exactly matches `user.agent.pi.policy.yaml`'s expansion (github=4 + codex=3 + 4 domains=11).
+- **Status**: confirmed-live
 
-`spec -> compose -> base image -> proxy -> agent image -> validation`
+## Decision 5: Template/Example Policy Files
 
-That gives you control without recreating all upstream generality.
+- **Decision**: `policy/policy-example.yaml`, `policy/user.agent.policy.yaml` (no `.pi`), `policy/user.policy-git-example.yaml` are templates/examples, not live config.
+- **Rationale**: Not mounted or read by `render-policy` in the `pi` agent configuration.
+- **Status**: confirmed-live
 
-## Better options than “clone everything and prune later”
+## Decision 6: Policy Mount Fix Candidate
 
-### Option A — Full fork, minimal edits
+- **Decision**: A well-evidenced (not-yet-applied) fix candidate: mount `policy/policy.yaml` → `/etc/agent-sandbox/policy/user.policy.yaml` (the shared-layer path `render-policy` actually reads).
+- **Rationale**: Confirmed independently three ways: code trace, missing-mount analysis, and an old session report's original-vs-user diff table.
+- **Status**: open
 
-Clone the repo and only change agent/OS settings.
+## Decision 7: Go-Binary CA Trust
 
-- Pro: closest to upstream
-- Con: highest reverse-engineering burden
-- Con: you keep carrying unused complexity
+- **Decision**: Go-binary CA trust (e.g., the `fabric` CLI) is already solved at the image layer via `images/base/Dockerfile`'s `ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` and `install-proxy-ca.sh`'s `update-ca-certificates --fresh`.
+- **Rationale**: No action needed.
+- **Status**: confirmed-live
 
-### Option B — From-scratch single-agent slice
+## Decision 8: Credential-Shim Data Flow
 
-Build only the parts needed for `pi-code-agent`.
+- **Decision**: Credential-shim data flow is end-to-end consistent: `credential_shim.py` ↔ `agentbox-git-askpass.sh` ↔ `shell-init.sh` ↔ `fabric-init.sh`'s dummy-key pattern ↔ `user.agent.pi.policy.yaml`'s `on_existing_header: replace` for `openrouter.ai` / `api.openai.com`.
+- **Rationale**: Verified by code trace and configuration analysis.
+- **Status**: confirmed-live
 
-- Pro: simplest mental model
-- Pro: best for learning
-- Con: you must define your own contract
+## Decision 9: "Fabric" Identity
 
-### Option C — Hybrid vendor model
+- **Decision**: "Fabric" = the real `danielmiessler/fabric` CLI, bundled inside the `pi` agent image so container-side and localhost-side shells share proxy-injected credentials. It is NOT a separate planned agent.
+- **Rationale**: `AGENTS.md` is outdated on this point.
+- **Status**: confirmed-live
 
-Keep the upstream repo as a reference/vendor, but create a thin local project that consumes only selected patterns.
+## Decision 10: `compose/base.yml` "Managed by agentbox" Banner
 
-- Pro: best balance
-- Pro: avoids blind copying
-- Pro: easier to evolve
-- Con: requires discipline about what is “borrowed” vs “owned”
+- **Decision**: The "Managed by agentbox" banner in `compose/base.yml` is cosmetic/leftover; the file is actually hand-maintained.
+- **Rationale**: Risk: could mislead a future agent session into refusing edits to it.
+- **Status**: confirmed-live
 
-## Recommended choice
+## Decision 11: TZ Typo Fix
 
-**Option C**.
+- **Decision**: TZ typo (`Europa/Berlin`) already fixed by maintainer.
+- **Rationale**: No action needed.
+- **Status**: confirmed-live
 
-Keep the upstream repo as a reference implementation, but define your own minimal project spec and generate only the artifacts you actually need.
+## Decision 12: Workspace Mounts
 
-## Minimum architecture for `pi-code-agent`
+- **Decision**: Workspace mounts (`../..:/workspace`, `..:/workspace/.agent-sandbox:ro`) are confirmed intentional given the real host layout — not a bug.
+- **Rationale**: Verified by maintainer.
+- **Status**: confirmed-live
 
-### 1. Spec layer
+## Decision 13: Documentation Accuracy
 
-A small source-of-truth file that defines:
+- **Decision**: `docs/base-image-contract.md` and `docs/interfaces.md` are verified accurate against real code — trustworthy.
+- **Rationale**: Verified by maintainer.
+- **Status**: confirmed-live
 
-- agent name
-- base image
-- proxy policy
-- mounts
-- env
-- shell entrypoints
-- validation commands
-- optional skills
+## Decision 14: Stale/Aspirational Documentation
 
-### 2. Compose layer
+- **Decision**: `docs/spec.md` and `docs/project-context.md` are confirmed stale/aspirational by maintainer — historical only.
+- **Rationale**: Do not cite as current truth.
+- **Status**: confirmed-dead
 
-One compose stack only, unless a second stack is strictly needed.
+## Decision 15: `docs/decisions.md` Existence
 
-### 3. Image layer
+- **Decision**: `docs/decisions.md` does not exist despite appearing in the file tree.
+- **Rationale**: This file is being created now.
+- **Status**: confirmed-dead
 
-Keep only:
+## Decision 16: `docs/fabric-integration-plan.md` Content
 
-- base image
-- proxy image
-- one agent image
+- **Decision**: `docs/fabric-integration-plan.md` is empty.
+- **Rationale**: No content to document.
+- **Status**: confirmed-live
 
-### 4. Policy layer
+## Open Items
 
-Keep policy explicit and narrow.
-
-Do not customize proxy internals unless policy rendering or enforcement truly requires it.
-
-### 5. Validation layer
-
-A few concrete checks:
-
-- container starts
-- proxy works
-- allowed outbound works
-- blocked outbound is blocked
-- agent shell loads correctly
-- skill file is visible where expected
-
-## Mind map
-
-```text
-pi-sandbox-build
-├── contract
-│   ├── single-agent goal
-│   ├── reproducibility target
-│   └── validation rules
-├── runtime
-│   ├── compose
-│   ├── pod or no pod
-│   ├── env
-│   └── mounts
-├── images
-│   ├── base
-│   ├── proxy
-│   └── pi agent
-├── policy
-│   ├── allowed hosts
-│   ├── credential behavior
-│   └── request rewriting
-├── skills
-│   ├── local skill for environment
-│   └── upstream SKILL.md adaptation
-├── automation
-│   ├── build scripts
-│   ├── start/stop scripts
-│   └── validation scripts
-└── docs
-    ├── source of truth
-    ├── runbook
-    └── troubleshooting notes
+- Whether the `init-firewall.sh` egress-leak self-test failure should be fatal in `entrypoint.sh` instead of a soft warning — maintainer does not recall original intent.
+- Unverified: host files `openrouter_api_key` / `openai_api_key` must exist under `${AGENTBOX_SECRET_DIR:-~/.config/agent-sandbox/secrets}/`.
+- The policy-mount fix (Decision 6) is evidenced but NOT YET APPLIED.
+- `proxy-reload.sh` does not exist yet.
+- `validate.sh` exists but is not fully tested.
+- Not yet reviewed: `docs/git-workflow.md`, `docs/troubleshooting.md`, `README.md`, `skills/operating-in-pi-sandbox.md` (per ROADMAP, not yet written), any `tests/` directory.
 ```
 
-## Working principle
+### 2. `docs/architecture-state.md` — CREATE
 
-Use the smallest artifact that can prove the next assumption.
+```markdown
+# Architecture State — pi-sandbox-build
 
-That means:
+## Runtime Behavior: Policy Loading
 
-1. make the agent start
-2. make the proxy policy work
-3. make one skill load
-4. only then expand the system
+### How Policy Actually Loads Today
 
-## What I would not do yet
+1. `entrypoint.sh` runs `render-policy`.
+2. `render-policy` reads `AGENTBOX_ACTIVE_AGENT=pi` (set in `compose/agent.pi.yml`).
+3. This forces the _layered_ render branch, which reads three paths under `/etc/agent-sandbox/policy/`:
+   - `user.policy.yaml` (shared layer) — unmounted → silently empty
+   - `user.agent.policy.yaml` (agent layer) — mounted from `policy/user.agent.pi.policy.yaml`
+   - devcontainer layer — unmounted → empty
+4. Plus a baseline `pi`-service expansion that yields zero hosts by design.
+5. The output becomes `POLICY_PATH`; `enforcer.py` reads only that rendered path.
 
-- full Go CLI recreation
-- multi-agent registry
-- generic template engine
-- custom abstraction layers for every image
-- premature pod orchestration if compose alone is enough
-- proxy code changes before policy and compose are exhausted
+### Live vs. Orphaned Files
 
-## Why the proxy feels hard
+| File                                       | Status   | Notes                                                                   |
+| ------------------------------------------ | -------- | ----------------------------------------------------------------------- |
+| `policy/user.agent.pi.policy.yaml`         | Live     | The only live policy file                                               |
+| `images/proxy/policy.yaml`                 | Orphaned | Mounted to `/etc/mitmproxy/policy.yaml` but not read by `render-policy` |
+| `policy/policy.yaml` (root)                | Orphaned | Not read by `render-policy`                                             |
+| `policy/policy-example.yaml`               | Template | Not live config                                                         |
+| `policy/user.agent.policy.yaml` (no `.pi`) | Template | Not live config                                                         |
+| `policy/user.policy-git-example.yaml`      | Template | Not live config                                                         |
 
-That is expected.
+### Policy Mount Fix Candidate
 
-The proxy is the security boundary, so it carries more complexity than the agent image. The upstream repo treats proxy enforcement as security-critical and keeps it separate from the base image and agent image layers.
+- **Evidenced but NOT YET APPLIED**: mount `policy/policy.yaml` → `/etc/agent-sandbox/policy/user.policy.yaml` (the shared-layer path `render-policy` actually reads).
+- Confirmed independently three ways: code trace, missing-mount analysis, and an old session report's original-vs-user diff table.
 
-## Task split
+## Credential-Shim Data Flow
 
-### Task 1 — Define the contract
+### End-to-End Flow
 
-Write a short spec for:
+1. `credential_shim.py` ↔ `agentbox-git-askpass.sh` ↔ `shell-init.sh` ↔ `fabric-init.sh`'s dummy-key pattern ↔ `user.agent.pi.policy.yaml`'s `on_existing_header: replace` for `openrouter.ai` / `api.openai.com`.
+2. Flow is end-to-end consistent.
 
-- one agent
-- one compose flow
-- one policy file
-- one validation path
+### Init Path
 
-### Task 2 — Freeze the minimal runtime
+- **Stated in `AGENTS.md`**: `/etc/agent-sandbox/shell-init.sh`
+- **Actual code default**: `/run/agentbox/credential-shims/init.zsh`
 
-Decide whether the canonical launcher is:
+## Go-Binary CA Trust
 
-- `podman-compose`
-- plain `podman`
-- a small shell wrapper
+- Already solved at the image layer via `images/base/Dockerfile`'s `ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` and `install-proxy-ca.sh`'s `update-ca-certificates --fresh`.
+- No action needed.
 
-### Task 3 — Extract the proxy boundary
+## "Fabric" Identity
 
-Identify exactly which proxy behavior you need:
+- "Fabric" = the real `danielmiessler/fabric` CLI, bundled inside the `pi` agent image so container-side and localhost-side shells share proxy-injected credentials.
+- It is NOT a separate planned agent — `AGENTS.md` is outdated on this point.
 
-- allowlist only
-- credential injection
-- request rewriting
-- service catalog mapping
+## Other Runtime Details
 
-### Task 4 — Build one end-to-end slice
+- `compose/base.yml`'s "Managed by agentbox" banner is cosmetic/leftover; the file is actually hand-maintained. Risk: could mislead a future agent session into refusing edits to it.
+- TZ typo (`Europa/Berlin`) already fixed by maintainer.
+- Workspace mounts (`../..:/workspace`, `..:/workspace/.agent-sandbox:ro`) are confirmed intentional given the real host layout — not a bug.
 
-Get `pi-code-agent` running with the smallest usable policy.
+## Open Items
 
-### Task 5 — Expand only if blocked
+- Whether the `init-firewall.sh` egress-leak self-test failure should be fatal in `entrypoint.sh` instead of a soft warning — maintainer does not recall original intent.
+- Unverified: host files `openrouter_api_key` / `openai_api_key` must exist under `${AGENTBOX_SECRET_DIR:-~/.config/agent-sandbox/secrets}/`.
+- The policy-mount fix above is evidenced but NOT YET APPLIED.
+- `proxy-reload.sh` does not exist yet.
+- `validate.sh` exists but is not fully tested.
+- Not yet reviewed: `docs/git-workflow.md`, `docs/troubleshooting.md`, `README.md`, `skills/operating-in-pi-sandbox.md` (per ROADMAP, not yet written), any `tests/` directory.
 
-Add pod orchestration, extra scripts, or templates only when the slice proves insufficient.
+## Deprecated Sources
 
-## Open decisions to validate
+- `docs/spec.md`, `docs/project-context.md`, `docs/fabric-integration-plan.md` — do not cite as current truth.
+- The old Fabric-agent session report (already mined for conclusions above; its remaining unresolved DNS/Bad-Gateway findings are believed to be from a different environment, not reproduced here).
+```
 
-1. Is this strictly a **single-agent** project, or should the structure stay ready for more agents later?
-2. Do you need **upstream-equivalent proxy behavior**, or only the minimum policy enforcement required for your environment?
-3. Should **podman-compose** remain the canonical workflow, or is a plain script-driven flow acceptable?
-4. Do you want the spec optimized for **your machine only**, or for later reuse by another person?
+### 3. `AGENTS.md` — PATCH ONLY
 
-## Current working assumption
+**Changes to make:**
 
-The best path is a **spec-driven single-agent sandbox** with a thin shell-based build flow and only the proxy parts you truly need.
+1. **Fix the Fabric description**: Change from "separate planned agent" to "the real `danielmiessler/fabric` CLI, bundled inside the `pi` agent image so container-side and localhost-side shells share proxy-injected credentials."
 
-Everything else stays deferred until a concrete need appears.
+2. **Fix the credential-shim init path**: Change from `/etc/agent-sandbox/shell-init.sh` to `/run/agentbox/credential-shims/init.zsh`.
 
-## Base Image Distribution
-
-### Decision
-
-Use the upstream Debian Bookworm base image.
-
-### Rationale
-
-Pi Sandbox follows the upstream runtime implementation whenever possible.
-
-Maintaining the same base distribution:
-
-- minimizes divergence,
-- simplifies debugging,
-- reduces maintenance,
-- allows direct comparison with upstream behavior.
-
-The host operating system is independent from the container operating system.
+**Do not touch anything else in this file.**

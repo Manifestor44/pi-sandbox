@@ -8,8 +8,8 @@ Pi Sandbox is a locked-down local sandbox for running AI coding agents with netw
 egress policy enforcement and filesystem isolation. It uses Podman (rootless) and
 a mitmproxy sidecar for traffic control.
 
-**Current agent:** Pi (`@mariozechner/pi-coding-agent`)
-**Planned second agent:** Fabric (`danielmiessler/Fabric`)
+**Current agent:** Pi (`@earendil-works/pi-coding-agent`)
+Current tools: Fabric CLI (`@danielmiessler/Fabric`) # Bundled inside the pi agent image so container-side and localhost-side shells share proxy-injected credentials.
 
 ## Repository Layout
 

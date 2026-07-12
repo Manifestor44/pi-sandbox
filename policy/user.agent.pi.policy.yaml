@@ -1,0 +1,33 @@
+services:
+  - github
+  - codex
+
+domains:
+  - pi.dev
+  - registry.npmjs.org
+
+  - host: openrouter.ai
+    rules:
+      - schemes: [https]
+        methods: [GET, POST, HEAD]
+    transform:
+      request:
+        headers:
+          Authorization:
+            secret: openrouter_api_key
+            transform:
+              type: bearer
+        on_existing_header: replace
+
+  - host: api.openai.com
+    rules:
+      - schemes: [https]
+        methods: [GET, POST, HEAD]
+    transform:
+      request:
+        headers:
+          Authorization:
+            secret: openai_api_key
+            transform:
+              type: bearer
+        on_existing_header: replace

@@ -1,0 +1,7 @@
+# User-owned modifications targeted exclusively at the Pi sandbox layer.
+# Safe to edit.
+services:
+  agent:
+    volumes:
+      - ${HOME}/.config/pi:/home/dev/.config/pi:ro
+      - ${HOME}/.config/agents:/home/dev/.config/agents:ro

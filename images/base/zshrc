@@ -1,0 +1,25 @@
+# Minimal zsh configuration for agent-sandbox
+# Users can mount their own dotfiles for customization
+
+# History - Ensure directory is writable or fallback to home to prevent loss
+HISTDIR="/commandhistory"
+if [ -w "$HISTDIR" ]; then
+  HISTFILE="$HISTDIR/.zsh_history"
+else
+  HISTFILE="$HOME/.zsh_history"
+fi
+
+HISTSIZE=10000
+SAVEHIST=10000
+setopt SHARE_HISTORY
+setopt HIST_IGNORE_DUPS
+
+# Basic completion
+autoload -Uz compinit && compinit
+
+# fzf integration (Debian/Ubuntu fallback paths)
+[ -f /usr/share/doc/fzf/examples/key-bindings.zsh ] && source /usr/share/doc/fzf/examples/key-bindings.zsh
+[ -f /usr/share/doc/fzf/examples/completion.zsh ] && source /usr/share/doc/fzf/examples/completion.zsh
+
+# Simple prompt: user@host:path$ (Token-efficient for AI parsers)
+PROMPT='%n@%m:%~%# '

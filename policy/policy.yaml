@@ -1,0 +1,45 @@
+# Default proxy policy - blocks all outbound traffic
+# Used directly for legacy single-file policy setups and as the base source path.
+# Layered CLI setups render the effective policy before mitmproxy starts.
+# See docs/policy for details
+# Agent sandbox network policy
+#
+# Services, hosts, and optional request rules allowed through the proxy.
+# All other traffic is blocked with 403.
+# Apply edits without restarting: agentbox proxy reload
+
+services:
+  - github
+  - codex
+
+domains:
+  # Shorthand domain allowlist
+  - pi.dev
+  - registry.npmjs.org
+
+  # Rich-syntax with bearer token injection
+  - host: openrouter.ai
+    rules:
+      - schemes: [https]
+        methods: [GET, POST]
+    transform:
+      request:
+        headers:
+          Authorization:
+            secret: openrouter_api_key
+            transform:
+              type: bearer
+        on_existing_header: fail
+
+  - host: api.openai.com
+    rules:
+      - schemes: [https]
+        methods: [GET, POST]
+    transform:
+      request:
+        headers:
+          Authorization:
+            secret: openai_api_key
+            transform:
+              type: bearer
+        on_existing_header: fail

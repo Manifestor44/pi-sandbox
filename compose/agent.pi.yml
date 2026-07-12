@@ -1,0 +1,23 @@
+# Maintainer core configuration for the Pi agent layer.
+# Do not edit directly. Contains canonical engine volume definitions.
+services:
+  proxy:
+    userns_mode: "keep-id"
+    volumes:
+      - type: bind
+        source: ../policy/user.agent.pi.policy.yaml
+        target: /etc/agent-sandbox/policy/user.agent.policy.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      - AGENTBOX_ACTIVE_AGENT=pi
+  agent:
+    image: pi-agent:${TAG:-local}
+    volumes:
+      # Internal persistent maintainer volume targets
+      - pi-state:/home/dev/.pi
+      - pi-history:/commandhistory
+volumes:
+  pi-state:
+  pi-history:

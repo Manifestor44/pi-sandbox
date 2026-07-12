@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import os
+import sys
+
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import credential_shim  # noqa: E402
+import policy_injection  # noqa: E402
+import service_catalog  # noqa: E402
+
+DEFAULT_SINGLE_POLICY_PATH = "/etc/mitmproxy/policy.yaml"
+DEFAULT_SHARED_POLICY_PATH = "/etc/agent-sandbox/policy/user.policy.yaml"
+DEFAULT_AGENT_POLICY_PATH = "/etc/agent-sandbox/policy/user.agent.policy.yaml"
+DEFAULT_DEVCONTAINER_POLICY_PATH = "/etc/agent-sandbox/policy/devcontainer.policy.yaml"
+KNOWN_AGENTS = {"claude", "codex", "copilot", "factory", "gemini", "hermes", "opencode", "pi"}
+ALLOWED_SCHEMES = ("http", "https")
+DEFAULT_RULE_SCHEMES = ["http", "https"]
+MISSING = object()
+RULE_OWNER_KEY = "_agentbox_rule_owner"
+DOMAIN_RULE_OWNER = ("domain", None)
+
+
+class RenderPolicyError(Exception):
+    """Raised when render-policy refuses to render the requested policy.
+
+    Library callers (e.g. the proxy enforcer's hot-reload path) catch this
+    directly. The CLI `main()` entry point converts it to a stderr line plus
+    exit code 1 so the shell-facing contract is unchanged.
+    """
+
+
+def fail(message):
+    raise RenderPolicyError(message)
+
+
+def load_policy_file(path, required=False):
+    if not path or not os.path.exists(path):
+        if required:
+            fail(f"Policy file not found: {path}")
+        return {}
+
+    if os.path.isdir(path):
+        fail(f"Policy path is a directory, expected a file: {path}")
+
+    if not os.path.isfile(path):
+        fail(f"Policy path is not a regular file: {path}")
+
+    with open(path, encoding="utf-8") as handle:
+        data = yaml.safe_load(handle) or {}
+
+    if not isinstance(data, dict):
+        fail(f"Policy file must contain a YAML mapping: {path}")
+
+    for field in ("services", "domains"):
+        if field in data and data[field] is not None and not isinstance(data[field], list):
+            fail(f"Policy field '{field}' must be a YAML list in: {path}")
+
+    return data
+
+
+def merge_other_fields(base, overlay):
+    merged = dict(base)
+
+    for key, value in overlay.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = merge_other_fields(merged[key], value)
+        elif isinstance(value, list):
+            merged[key] = list(value)
+        else:
+            merged[key] = value
+
+    return merged
+
+
+def remove_policy_list_fields(policy):
+    return {
+        key: value
+        for key, value in policy.items()
+        if key not in ("services", "domains", "credential_shim")
+    }
+
+
+def reject_renderer_owned_fields(policy, context):
+    if "credential_shim" in policy:
+        fail(
+            f"{context}.credential_shim is renderer-owned and cannot be authored in policy files"
+        )
+
+
+def normalize_string(value, context):
+    if not isinstance(value, str):
+        fail(f"{context} must be a string, got {type(value).__name__}: {value!r}")
+
+    normalized = value.strip()
+    if not normalized:
+        fail(f"{context} must not be empty")
+
+    return normalized
+
+
+def normalize_host_pattern(value, context):
+    host = normalize_string(value, context).lower()
+
+    if "://" in host or "/" in host or "?" in host or "#" in host:
+        fail(f"{context} must be a bare host or wildcard host, got {value!r}")
+    if ":" in host:
+        fail(f"{context} must not include a port, got {value!r}")
+
+    if host.startswith("*."):
+        suffix = host[2:]
+        if not suffix or suffix.startswith(".") or "*" in suffix:
+            fail(f"{context} has an invalid wildcard host {value!r}")
+        return f"*.{suffix}"
+
+    if "*" in host:
+        fail(
+            f"{context} uses unsupported wildcard syntax {value!r}; "
+            "only a leading '*.' wildcard is supported"
+        )
+
+    return host
+
+
+def make_catch_all_rule():
+    return {"schemes": list(DEFAULT_RULE_SCHEMES)}
+
+
+def apply_rule_transform(rules, transform):
+    if transform is None:
+        return rules
+
+    transformed_rules = []
+    for rule in rules:
+        transformed_rule = dict(rule)
+        transformed_rule["transform"] = transform
+        transformed_rules.append(transformed_rule)
+    return transformed_rules
+
+
+def normalize_merge_mode(value, context):
+    if value is MISSING:
+        return None
+
+    merge_mode = normalize_string(value, f"{context}.merge_mode").lower()
+    if merge_mode != "replace":
+        fail(
+            f"{context}.merge_mode must be 'replace' when set, got {value!r}"
+        )
+
+    return merge_mode
+
+
+def normalize_scheme_values(values, context, field_name):
+    seen = set()
+
+    for index, value in enumerate(values):
+        scheme = normalize_string(value, f"{context}.{field_name}[{index}]").lower()
+        if scheme not in ALLOWED_SCHEMES:
+            fail(
+                f"{context}.{field_name}[{index}] must be one of {sorted(ALLOWED_SCHEMES)}, "
+                f"got {value!r}"
+            )
+        seen.add(scheme)
+
+    if not seen:
+        fail(f"{context}.{field_name} must not be empty")
+
+    return [scheme for scheme in ALLOWED_SCHEMES if scheme in seen]
+
+
+def normalize_method_values(values, context, field_name):
+    seen = set()
+
+    for index, value in enumerate(values):
+        method = normalize_string(value, f"{context}.{field_name}[{index}]").upper()
+        if any(character.isspace() for character in method):
+            fail(
+                f"{context}.{field_name}[{index}] must not contain whitespace, got {value!r}"
+            )
+        seen.add(method)
+
+    if not seen:
+        fail(f"{context}.{field_name} must not be empty")
+
+    return sorted(seen)
+
+
+def normalize_rule_schemes(rule, context):
+    schemes = rule.get("schemes", MISSING)
+
+    if schemes is MISSING:
+        return list(DEFAULT_RULE_SCHEMES)
+
+    if not isinstance(schemes, list):
+        fail(
+            f"{context}.schemes must be a YAML list, got {type(schemes).__name__}: {schemes!r}"
+        )
+
+    return normalize_scheme_values(schemes, context, "schemes")
+
+
+def normalize_rule_methods(rule, context):
+    methods = rule.get("methods", MISSING)
+
+    if methods is MISSING:
+        return None
+
+    if not isinstance(methods, list):
+        fail(
+            f"{context}.methods must be a YAML list, got {type(methods).__name__}: {methods!r}"
+        )
+
+    return normalize_method_values(methods, context, "methods")
+
+
+def normalize_path_matcher(value, context):
+    if not isinstance(value, dict):
+        fail(f"{context}.path must be a YAML mapping, got {type(value).__name__}: {value!r}")
+
+    unknown_keys = sorted(set(value) - {"exact", "prefix"})
+    if unknown_keys:
+        fail(f"{context}.path contains unsupported keys: {unknown_keys}")
+
+    match_keys = [key for key in ("exact", "prefix") if key in value]
+    if len(match_keys) != 1:
+        fail(f"{context}.path must contain exactly one of 'exact' or 'prefix'")
+
+    match_key = match_keys[0]
+    path_value = normalize_string(value[match_key], f"{context}.path.{match_key}")
+    if not path_value.startswith("/"):
+        fail(
+            f"{context}.path.{match_key} must start with '/', got {value[match_key]!r}"
+        )
+
+    return {match_key: path_value}
+
+
+def normalize_query_matcher(value, context):
+    if not isinstance(value, dict):
+        fail(f"{context}.query must be a YAML mapping, got {type(value).__name__}: {value!r}")
+
+    unknown_keys = sorted(set(value) - {"exact"})
+    if unknown_keys:
+        fail(f"{context}.query contains unsupported keys: {unknown_keys}")
+
+    if "exact" not in value:
+        fail(f"{context}.query must contain an 'exact' matcher")
+
+    exact = value["exact"]
+    if not isinstance(exact, dict):
+        fail(
+            f"{context}.query.exact must be a YAML mapping, got {type(exact).__name__}: {exact!r}"
+        )
+
+    normalized_exact = {}
+
+    for name in sorted(exact):
+        if not isinstance(name, str) or not name:
+            fail(f"{context}.query.exact keys must be non-empty strings, got {name!r}")
+
+        raw_values = exact[name]
+        if isinstance(raw_values, str):
+            normalized_exact[name] = [raw_values]
+            continue
+
+        if not isinstance(raw_values, list):
+            fail(
+                f"{context}.query.exact.{name} must be a string or YAML list of strings, "
+                f"got {type(raw_values).__name__}: {raw_values!r}"
+            )
+
+        if not raw_values:
+            fail(f"{context}.query.exact.{name} must not be an empty list")
+
+        values = []
+        for index, item in enumerate(raw_values):
+            if not isinstance(item, str):
+                fail(
+                    f"{context}.query.exact.{name}[{index}] must be a string, "
+                    f"got {type(item).__name__}: {item!r}"
+                )
+            values.append(item)
+        normalized_exact[name] = sorted(values)
+
+    return {"exact": normalized_exact}
+
+
+def normalize_rule(rule, context):
+    if not isinstance(rule, dict):
+        fail(f"{context} must be a YAML mapping, got {type(rule).__name__}: {rule!r}")
+
+    supported_keys = {"schemes", "methods", "path", "query"}
+    unknown_keys = sorted(set(rule) - supported_keys)
+    if unknown_keys:
+        fail(f"{context} contains unsupported keys: {unknown_keys}")
+
+    if not rule:
+        fail(
+            f"{context} must not be empty; "
+            "use an explicit catch-all rule such as 'schemes: [https]' for host-wide trust"
+        )
+
+    normalized = {
+        "schemes": normalize_rule_schemes(rule, context),
+    }
+
+    methods = normalize_rule_methods(rule, context)
+    if methods is not None:
+        normalized["methods"] = methods
+
+    if "path" in rule:
+        normalized["path"] = normalize_path_matcher(rule["path"], context)
+
+    if "query" in rule:
+        normalized["query"] = normalize_query_matcher(rule["query"], context)
+
+    return normalized
+
+
+def rule_identity(rule):
+    return json.dumps(strip_rule_owner(rule), sort_keys=True, separators=(",", ":"))
+
+
+def rule_owner(rule):
+    return rule.get(RULE_OWNER_KEY)
+
+
+def strip_rule_owner(rule):
+    stripped = dict(rule)
+    stripped.pop(RULE_OWNER_KEY, None)
+    return stripped
+
+
+def attach_rule_owner(rule, owner):
+    tagged = dict(rule)
+    tagged[RULE_OWNER_KEY] = owner
+    return tagged
+
+
+def dedupe_rules(rules, owner_sensitive=False):
+    result = []
+    seen = set()
+
+    for rule in rules:
+        identity = rule_identity(rule)
+        if owner_sensitive:
+            identity = (identity, rule_owner(rule))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        result.append(rule)
+
+    return result
+
+
+def normalize_rules(value, context):
+    if not isinstance(value, list):
+        fail(f"{context}.rules must be a YAML list, got {type(value).__name__}: {value!r}")
+
+    if not value:
+        fail(
+            f"{context}.rules must not be empty; "
+            "use a string domain entry or an explicit catch-all rule instead"
+        )
+
+    normalized = []
+    for index, rule in enumerate(value):
+        normalized.append(normalize_rule(rule, f"{context}.rules[{index}]"))
+
+    return dedupe_rules(normalized)
+
+
+def make_host_record(host, rules=None):
+    return {
+        "host": host,
+        "rules": list(rules or [make_catch_all_rule()]),
+    }
+
+
+def normalize_domain_entry(entry, context):
+    if isinstance(entry, str):
+        host = normalize_host_pattern(entry, context)
+        return make_host_record(host), None
+
+    if not isinstance(entry, dict):
+        fail(
+            f"{context} must be either a string host or a YAML mapping, "
+            f"got {type(entry).__name__}: {entry!r}"
+        )
+
+    supported_keys = {"host", "merge_mode", "rules", "transform"}
+    unknown_keys = sorted(set(entry) - supported_keys)
+    if unknown_keys:
+        fail(f"{context} contains unsupported keys: {unknown_keys}")
+
+    if "host" not in entry:
+        fail(f"{context} must contain 'host'")
+    if "rules" not in entry:
+        fail(
+            f"{context} must contain 'rules'; "
+            "use a string domain entry for a catch-all host allow"
+        )
+
+    host = normalize_host_pattern(entry["host"], f"{context}.host")
+    merge_mode = normalize_merge_mode(entry.get("merge_mode", MISSING), context)
+    transform = None
+    if "transform" in entry:
+        transform = policy_injection.normalize_rule_transform(
+            entry["transform"],
+            f"{context}.transform",
+            fail,
+        )
+    rules = normalize_rules(entry["rules"], context)
+    rules = apply_rule_transform(rules, transform)
+    return make_host_record(host, rules), merge_mode
+
+
+def host_sort_key(record, original_index):
+    host = record["host"]
+    if host.startswith("*."):
+        return (1, -len(host[2:]), original_index)
+    return (0, 0, original_index)
+
+
+def make_render_state():
+    return {
+        "hosts": {},
+        "order": [],
+        "other": {},
+        "credential_shim": [],
+    }
+
+
+def apply_host_record(state, record, merge_mode=None, owner=None):
+    host = record["host"]
+    owned_rules = [attach_rule_owner(rule, owner) for rule in record["rules"]]
+
+    if host in state["hosts"]:
+        if merge_mode == "replace":
+            state["hosts"][host] = {
+                "host": host,
+                "rules": owned_rules,
+            }
+            return
+
+        state["hosts"][host]["rules"] = dedupe_rules(
+            state["hosts"][host]["rules"] + owned_rules,
+            owner_sensitive=True,
+        )
+        return
+
+    state["order"].append(host)
+    state["hosts"][host] = {
+        "host": host,
+        "rules": owned_rules,
+    }
+
+
+def discard_service_contributions(state, service_name):
+    service_owner = ("service", service_name)
+    for host in list(state["order"]):
+        record = state["hosts"].get(host)
+        if record is None:
+            continue
+        remaining = [
+            rule for rule in record["rules"]
+            if rule_owner(rule) != service_owner
+        ]
+        if remaining:
+            state["hosts"][host]["rules"] = remaining
+        else:
+            del state["hosts"][host]
+            state["order"] = [existing for existing in state["order"] if existing != host]
+
+    state["credential_shim"] = [
+        entry for entry in state["credential_shim"]
+        if entry["owner"] != service_owner
+    ]
+
+
+def apply_service_expansion(state, expansion):
+    service_name = expansion["name"]
+    if expansion["merge_mode"] == "replace":
+        discard_service_contributions(state, service_name)
+
+    service_owner = ("service", service_name)
+    for record in expansion["records"]:
+        apply_host_record(state, record, owner=service_owner)
+    for hint in expansion.get("credential_shim") or []:
+        state["credential_shim"].append({
+            "owner": service_owner,
+            "hint": hint,
+        })
+
+
+def apply_policy_layer(state, policy, context):
+    reject_renderer_owned_fields(policy, context)
+    state["other"] = merge_other_fields(
+        state["other"],
+        remove_policy_list_fields(policy),
+    )
+
+    for index, service_value in enumerate(policy.get("services") or []):
+        service_context = f"{context}.services[{index}]"
+        expansion = service_catalog.expand_service_entry(
+            service_value,
+            service_context,
+            fail,
+        )
+        apply_service_expansion(state, expansion)
+
+    for index, domain_value in enumerate(policy.get("domains") or []):
+        record, merge_mode = normalize_domain_entry(
+            domain_value,
+            f"{context}.domains[{index}]",
+        )
+        apply_host_record(state, record, merge_mode, owner=DOMAIN_RULE_OWNER)
+
+
+def finalize_render_state(state):
+    rendered = dict(state["other"])
+    ordered_records = []
+    for host in state["order"]:
+        record = state["hosts"][host]
+        ordered_records.append(
+            {
+                "host": record["host"],
+                "rules": dedupe_rules(
+                    [strip_rule_owner(rule) for rule in record["rules"]]
+                ),
+            }
+        )
+    order_by_host = {host: index for index, host in enumerate(state["order"])}
+    rendered["domains"] = sorted(
+        ordered_records,
+        key=lambda record: host_sort_key(record, order_by_host[record["host"]]),
+    )
+    shim_payload = credential_shim.payload_from_hints(
+        [entry["hint"] for entry in state["credential_shim"]],
+        fail,
+    )
+    if shim_payload["hints"]:
+        rendered["credential_shim"] = shim_payload
+    return rendered
+
+
+def render_layered_policy(active_agent):
+    shared_policy_path = os.getenv("AGENTBOX_SHARED_POLICY_PATH", DEFAULT_SHARED_POLICY_PATH)
+    agent_policy_path = os.getenv("AGENTBOX_AGENT_POLICY_PATH", DEFAULT_AGENT_POLICY_PATH)
+    devcontainer_policy_path = os.getenv("AGENTBOX_DEVCONTAINER_POLICY_PATH", DEFAULT_DEVCONTAINER_POLICY_PATH)
+
+    state = make_render_state()
+    apply_policy_layer(state, {"services": [active_agent], "domains": []}, "baseline")
+    apply_policy_layer(state, load_policy_file(shared_policy_path), shared_policy_path)
+    apply_policy_layer(state, load_policy_file(agent_policy_path), agent_policy_path)
+    apply_policy_layer(state, load_policy_file(devcontainer_policy_path), devcontainer_policy_path)
+    return finalize_render_state(state)
+
+
+def render_single_policy():
+    policy_source_path = os.getenv("AGENTBOX_POLICY_SOURCE_PATH", DEFAULT_SINGLE_POLICY_PATH)
+    state = make_render_state()
+    apply_policy_layer(
+        state,
+        load_policy_file(policy_source_path, required=True),
+        policy_source_path,
+    )
+    return finalize_render_state(state)
+
+
+def render_policy():
+    active_agent = os.getenv("AGENTBOX_ACTIVE_AGENT", "").strip()
+    if active_agent:
+        if active_agent not in KNOWN_AGENTS:
+            fail(
+                "Unknown agent in AGENTBOX_ACTIVE_AGENT: "
+                f"{active_agent!r} (expected one of {sorted(KNOWN_AGENTS)})"
+            )
+        return render_layered_policy(active_agent)
+    return render_single_policy()
+
+
+def write_credential_shim_init(rendered_policy, init_path=None):
+    path = init_path
+    if path is None:
+        path = os.getenv("AGENTBOX_CREDENTIAL_SHIM_INIT_PATH", "").strip()
+    if not path:
+        return
+    credential_shim.write_init(
+        path,
+        rendered_policy.get("credential_shim"),
+        fail,
+    )
+
+
+# Rule keys that are safe to surface to the contained agent. Notably excludes
+# `transform`, which carries header-injection directives and secret IDs.
+PUBLIC_RULE_KEYS = ("schemes", "methods", "path", "query")
+
+PUBLIC_POLICY_HEADER = (
+    "# Effective proxy allowlist for this sandbox (read-only, sanitized).\n"
+    "# Generated by agentbox at proxy startup; refreshed on every proxy restart\n"
+    "# and on each successful SIGHUP hot reload.\n"
+    "#\n"
+    "# Hosts listed here are reachable through the proxy. Any other host returns\n"
+    "# HTTP 403 'Blocked by proxy policy: <host>'. Credentials and request-\n"
+    "# rewriting rules are intentionally omitted.\n"
+)
+
+
+def public_policy_view(rendered_policy):
+    """Return a sanitized, agent-safe view of the rendered policy.
+
+    Exposes only the host allowlist: each host plus its scheme/method/path/query
+    matchers. Drops the renderer-owned `credential_shim` payload and per-rule
+    `transform` directives, both of which can reference secret IDs, and drops any
+    other top-level fields. Whitelist-based, so fields added later never leak by
+    default.
+    """
+    public_domains = []
+    for record in rendered_policy.get("domains") or []:
+        public_rules = [
+            {key: rule[key] for key in PUBLIC_RULE_KEYS if key in rule}
+            for rule in record.get("rules") or []
+        ]
+        public_domains.append({"host": record["host"], "rules": public_rules})
+    return {"domains": public_domains}
+
+
+def write_public_policy(rendered_policy, public_path=None):
+    path = public_path
+    if path is None:
+        path = os.getenv("AGENTBOX_PUBLIC_POLICY_PATH", "").strip()
+    if not path:
+        return
+    public_yaml = yaml.safe_dump(public_policy_view(rendered_policy), sort_keys=False)
+    # The public export is a convenience for the contained agent, not a
+    # correctness dependency. A filesystem problem here must not take down the
+    # proxy (unlike the credential shim, which auth depends on), so failures are
+    # logged and swallowed rather than raised.
+    try:
+        output_dir = os.path.dirname(path)
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(PUBLIC_POLICY_HEADER)
+            handle.write(public_yaml)
+    except OSError as error:
+        print(f"warning: could not write public policy to {path}: {error}", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Render the effective proxy policy")
+    parser.add_argument("--output", help="Write rendered YAML to this path instead of stdout")
+    parser.add_argument(
+        "--credential-shim-output",
+        help="Write generated credential shim init script to this path",
+    )
+    parser.add_argument(
+        "--public-output",
+        help="Write the sanitized, agent-visible allowlist to this path",
+    )
+    args = parser.parse_args()
+
+    try:
+        rendered_policy = render_policy()
+        rendered_yaml = yaml.safe_dump(rendered_policy, sort_keys=False)
+
+        if args.output:
+            output_dir = os.path.dirname(args.output)
+            if output_dir:
+                os.makedirs(output_dir, exist_ok=True)
+            with open(args.output, "w", encoding="utf-8") as handle:
+                handle.write(rendered_yaml)
+        else:
+            sys.stdout.write(rendered_yaml)
+
+        if args.credential_shim_output:
+            write_credential_shim_init(rendered_policy, args.credential_shim_output)
+
+        if args.public_output:
+            write_public_policy(rendered_policy, args.public_output)
+    except (RenderPolicyError, OSError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

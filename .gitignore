@@ -1,0 +1,70 @@
+# === Secrets ===
+**/secrets/
+*.key
+*.pem
+.env
+.env.local
+.env.*.local
+
+# === Podman / container runtime ===
+.volumes/
+volumes/
+*.local
+
+# === Proxy CA (generated at runtime) ===
+*.crt
+*.csr
+*.p12
+mitmproxy-ca.*
+
+# === OS files ===
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# === Editor / IDE ===
+.vscode/
+.idea/
+*.iml
+*.ipr
+*.iws
+.project
+.classpath
+.settings/
+
+# === Logs ===
+*.log
+logs/
+
+# === Build artifacts ===
+*.tar
+*.tar.gz
+*.zip
+dist/
+build/
+
+# === Node (if any tooling added) ===
+node_modules/
+
+# === Python (if any tooling added) ===
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# === Go (for Fabric integration) ===
+bin/
+*.exe
+*.test
+*.out
+go.sum
+
+# === Temporary files ===
+tmp/
+temp/
+*.tmp
+*.bak
+*.orig

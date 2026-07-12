@@ -1,0 +1,21 @@
+# Normalize line endings
+* text=auto eol=lf
+
+# Shell scripts
+*.sh text eol=lf
+
+# Dockerfiles
+Dockerfile* text eol=lf
+
+# YAML
+*.yaml text eol=lf
+*.yml text eol=lf
+
+# Markdown
+*.md text eol=lf
+
+# Binary files (never diff/merge)
+*.pem binary
+*.key binary
+*.crt binary
+*.p12 binary

@@ -1,7 +1,12 @@
 FROM mitmproxy/mitmproxy:latest
 
-# Match uid/gid with the default first user on MacOS to avoid permission issues with mounts
-RUN groupmod -g 501 mitmproxy && usermod -u 501 mitmproxy
+# Match the proxy process identity to the rootless host user selected at build time.
+# With userns=keep-id, the default 1000:1000 values map directly to a Linux host
+# user with UID/GID 1000 while preserving private 0700/0600 secret permissions.
+ARG PROXY_UID=1000
+ARG PROXY_GID=1000
+RUN groupmod --gid "${PROXY_GID}" mitmproxy \
+  && usermod --uid "${PROXY_UID}" --gid "${PROXY_GID}" mitmproxy
 
 # nc used for docker compose health check
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -37,7 +37,7 @@ Build a reproducible, maintainable local AI sandbox for a single `pi-code-agent`
 
 # Phase 3 — Skills
 
-- [ ] Write local operating skill (`skills/operating-in-pi-sandbox.md`)
+- [x] Write local operating skill (`skills/operating-in-pi-sandbox.md`)
 - [ ] Document host conventions
 - [ ] Document container conventions
 - [ ] Document troubleshooting workflow
@@ -51,7 +51,7 @@ Build a reproducible, maintainable local AI sandbox for a single `pi-code-agent`
 - [x] Down script (`scripts/down.sh`)
 - [x] Shell script (`scripts/shell.sh`)
 - [x] Logs script (`scripts/logs.sh`)
-- [ ] Validation script (`scripts/validate.sh`)
+- [x] Validation script (`scripts/validate.sh`)
 - [ ] Proxy-reload script (`scripts/proxy-reload.sh`)
 - [x] Cleanup script (`scripts/cleanup.sh`)
 
@@ -59,7 +59,7 @@ Build a reproducible, maintainable local AI sandbox for a single `pi-code-agent`
 
 # Phase 5 — Documentation
 
-- [x] Complete README
+- [ ] Complete README
 - [ ] Add usage examples
 - [ ] Expand troubleshooting guide
 - [ ] Document recovery procedures

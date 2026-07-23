@@ -5,7 +5,7 @@ services:
     userns_mode: "keep-id"
     volumes:
       - type: bind
-        source: ../policy/user.agent.pi.policy.yaml
+        source: ${SANDBOX_ROOT}/policy/user.agent.pi.policy.yaml
         target: /etc/agent-sandbox/policy/user.agent.policy.yaml
         read_only: true
         bind:

@@ -9,7 +9,7 @@ services:
       - proxy-state:/home/mitmproxy/.mitmproxy
       - proxy-ca:/ca-export
       - type: bind
-        source: ../policy/user.policy.yaml
+        source: ${SANDBOX_ROOT}/policy/user.policy.yaml
         target: /etc/agent-sandbox/policy/user.policy.yaml
         read_only: true
         bind:
@@ -45,8 +45,8 @@ services:
       - SETUID
       - SETGID
     volumes:
-      - ../..:/workspace
-      - ..:/workspace/.agent-sandbox:ro
+      - ${WORKSPACE_ROOT}:/workspace
+      - ${SANDBOX_ROOT}:/workspace/.agent-sandbox:ro
       - proxy-ca:/etc/mitmproxy:ro
       - proxy-credential-shims:/run/agentbox/credential-shims:ro
     working_dir: /workspace

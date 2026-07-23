@@ -9,7 +9,7 @@ egress policy enforcement and filesystem isolation. It uses Podman (rootless) an
 a mitmproxy sidecar for traffic control.
 
 **Current agent:** Pi (`@earendil-works/pi-coding-agent`)
-Current tools: Fabric CLI (`@danielmiessler/Fabric`) # Bundled inside the pi agent image so container-side and localhost-side shells share proxy-injected credentials.
+Current tools: (not installed) Fabric CLI (`@danielmiessler/Fabric`) # Bundled inside the pi agent image so container-side and localhost-side shells share proxy-injected credentials.
 
 ## Repository Layout
 
@@ -51,7 +51,7 @@ Current tools: Fabric CLI (`@danielmiessler/Fabric`) # Bundled inside the pi age
 2. Check `skills/operating-in-pi-sandbox.md` for runtime constraints.
 3. Verify the sandbox is in a clean state: `./scripts/down.sh` then `./scripts/up.sh`.
 
-### When adding a new agent (e.g., Fabric)
+### When adding a new agent
 
 1. Create `images/agents/<name>/` with a `Dockerfile` extending `agent-sandbox-base:local`.
 2. Create `compose/agent.<name>.yml` with the service definition.

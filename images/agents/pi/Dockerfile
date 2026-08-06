@@ -31,7 +31,8 @@ RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd
 RUN mkdir -p /home/dev/.pi && chown -R dev:dev /home/dev/.pi
 
 # Install Pi coding agent via npm - must be root for global install
-ARG PI_VERSION=0.81.1
+ARG TZ
+ARG PI_VERSION=0.83.0
 RUN npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
 
 USER dev

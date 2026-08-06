@@ -2,6 +2,7 @@
 # Safe to edit.
 services:
   agent:
+    userns_mode: "keep-id"
     volumes:
-      - ${HOME}/.config/pi:/home/dev/.config/pi:ro
-      - ${HOME}/.config/agents:/home/dev/.config/agents:ro
+      - ${HOME}/.local/share/pi/skills:/home/dev/.pi/agent/skills:rw
+      - ${HOME}/.local/share/pi/agent/APPEND_SYSTEM.md:/home/dev/.pi/agent/APPEND_SYSTEM.md:ro

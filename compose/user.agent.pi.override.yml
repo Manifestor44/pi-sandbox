@@ -3,6 +3,12 @@
 services:
   agent:
     userns_mode: "keep-id"
+    environment:
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - NODE_EXTRA_CA_CERTS=/etc/mitmproxy/mitmproxy-ca.pem
     volumes:
-      - ${HOME}/.local/share/pi/skills:/home/dev/.pi/agent/skills:rw
       - ${HOME}/.local/share/pi/agent/APPEND_SYSTEM.md:/home/dev/.pi/agent/APPEND_SYSTEM.md:ro
+      - ${HOME}/.local/share/pi/skills:/home/dev/.pi/agent/skills:rw
+      - ${HOME}/.local/share/pi/agent/models.json:/home/dev/.pi/agent/models.json:rw
+      - ${HOME}/.local/share/pi/agent/settings.json:/home/dev/.pi/agent/settings.json:rw

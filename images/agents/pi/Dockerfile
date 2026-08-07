@@ -25,14 +25,13 @@ RUN mkdir -p /etc/apt/keyrings && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Debian installs fd as fdfind; symlink to fd for compatibility
-RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd
-
-# Create pi config directory
-RUN mkdir -p /home/dev/.pi && chown -R dev:dev /home/dev/.pi
+RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && mkdir -p /home/dev/.pi/agent \
+    && chown -R dev:dev /home/dev/.pi
 
 # Install Pi coding agent via npm - must be root for global install
 ARG TZ
-ARG PI_VERSION=0.83.0
+ARG PI_VERSION=0.84.1
 RUN npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
 
 USER dev

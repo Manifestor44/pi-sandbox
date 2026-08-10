@@ -69,10 +69,12 @@ RUN if [ -n "$EXTRA_PACKAGES" ]; then \
       && apt-get clean && rm -rf /var/lib/apt/lists/*; \
     fi
 
-# Set up non-root user using uid 501 to match default first user on MacOS
-# to avoid possible bind mount permission problems
+# Set up non-root user matching standard Arch Linux UID/GID (1000)
 ARG USERNAME=dev
-RUN groupadd --system --gid 501 ${USERNAME} && useradd --system --create-home --uid 501 --gid 501 --shell /bin/bash ${USERNAME}
+ARG USER_UID=1000
+ARG USER_GID=1000
+RUN groupadd --gid ${USER_GID} ${USERNAME} \
+  && useradd --create-home --uid ${USER_UID} --gid ${USER_GID} --shell /bin/zsh ${USERNAME}
 
 # Persist shell history (docker volume)
 RUN mkdir /commandhistory \

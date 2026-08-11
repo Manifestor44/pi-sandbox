@@ -31,3 +31,16 @@ domains:
             transform:
               type: bearer
         on_existing_header: replace
+
+  - host: generativelanguage.googleapis.com
+    rules:
+      - schemes: [https]
+        methods: [GET, POST, HEAD]
+    transform:
+      request:
+        headers:
+          x-goog-api-key:
+            secret: gemini_api_key
+            transform:
+              type: bearer
+        on_existing_header: replace

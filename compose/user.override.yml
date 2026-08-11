@@ -1,6 +1,5 @@
-# User-owned compose overrides applied to all CLI agents.
-# Safe to edit. agentbox will not overwrite this file.
-# Paths are resolved relative to .agent-sandbox/compose/.
+# User-owned Compose overrides applied to the shared Pi runtime.
+# Safe to edit. Relative paths are resolved from the sandbox repository.
 # Common examples:
 #   - ${HOME}/.config/agent-sandbox/shell.d:/home/dev/.config/agent-sandbox/shell.d:ro
 #   - ${HOME}/.config/agent-sandbox/dotfiles:/home/dev/.dotfiles:ro

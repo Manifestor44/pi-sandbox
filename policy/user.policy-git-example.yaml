@@ -1,7 +1,7 @@
-# Shared user-owned policy additions for layered agentbox sandboxes.
+# Shared user-owned policy additions for Pi Sandbox.
 #
-# This file is merged into the active agent baseline at proxy startup.
-# Changes take effect on proxy restart: agentbox compose restart proxy
+# Copy the relevant entries into user.policy.yaml.
+# Apply changes with: sandbox proxy-reload
 #
 # See docs/policy/schema.md for the full format reference.
 

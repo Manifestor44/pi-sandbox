@@ -20,7 +20,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
-      - proxy-credential-shims:/run/agentbox/credential-shims
+      - proxy-agentbox-run:/run/agentbox
     environment:
       - PROXY_MODE=enforce
     healthcheck:
@@ -45,10 +45,25 @@ services:
       - SETUID
       - SETGID
     volumes:
-      - ${WORKSPACE_ROOT}:/workspace
-      - ${SANDBOX_ROOT}:/workspace/.agent-sandbox:ro
+      - type: bind
+        source: ${WORKSPACE_ROOT}
+        target: /workspace
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SANDBOX_ROOT}/compose
+        target: /etc/agent-sandbox/runtime/compose
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SANDBOX_ROOT}/policy
+        target: /etc/agent-sandbox/runtime/policy
+        read_only: true
+        bind:
+          create_host_path: false
       - proxy-ca:/etc/mitmproxy:ro
-      - proxy-credential-shims:/run/agentbox/credential-shims:ro
+      - proxy-agentbox-run:/run/agentbox:ro
     working_dir: /workspace
     stdin_open: true
     tty: true
@@ -61,4 +76,4 @@ services:
 volumes:
   proxy-state:
   proxy-ca:
-  proxy-credential-shims:
+  proxy-agentbox-run:

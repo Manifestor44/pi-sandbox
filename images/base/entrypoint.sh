@@ -10,12 +10,12 @@ else
 	echo "[Firewall] Applying internal container firewall policies..."
 	# Execute with sudo as permitted by /etc/sudoers.d/firewall
 	if ! sudo /usr/local/bin/init-firewall.sh; then
-		echo "================================================================="
-		echo "WARNING: Internal firewall initialization bypassed or failed."
-		echo "This behavior is typical in strict rootless environments where"
-		echo "user namespaces lack permission to modify host network structures."
-		echo "================================================================="
-		# Changed from hard 'exit 1' to non-blocking to prevent rootless Podman crashes
+		echo "=================================================================" >&2
+		echo "FATAL: Firewall initialization failed." >&2
+		echo "The agent container will stop rather than run without egress controls." >&2
+		echo "Check the errors above and the host's rootless Podman capabilities." >&2
+		echo "=================================================================" >&2
+		exit 1
 	fi
 fi
 

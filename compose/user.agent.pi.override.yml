@@ -1,11 +1,6 @@
 # User-owned modifications targeted exclusively at the Pi sandbox layer.
 # Safe to edit.
 services:
-  proxy:
-    environment:
-      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
-      - OPENAI_API_KEY=${OPENAI_API_KEY}
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
   agent:
     userns_mode: "keep-id"
     environment:

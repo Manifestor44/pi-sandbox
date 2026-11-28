@@ -31,7 +31,7 @@ RUN ln -sf /usr/bin/fdfind /usr/local/bin/fd \
 
 # Install Pi coding agent via npm - must be root for global install
 ARG TZ
-ARG PI_VERSION=1.6.0
+ARG PI_VERSION=1.7.0
 RUN npm install -g @earendil-works/pi-coding-agent@${PI_VERSION}
 
 USER dev

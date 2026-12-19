@@ -43,4 +43,52 @@ domains:
             secret: gemini_api_key
             transform:
               type: bearer
-        on_existing_header: replace
+        on_existing_header:
+          replace
+
+          # Turntablism — Equipment & Vinyl
+  - host: www.stokyoworld.com
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  - host: www.htfr.com
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  - host: www.djqbert.com
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  - host: www.avery-zweckform.com
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  - host: shop.pat-dj.de
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  - host: recordsale.de
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  # Turntablism — Education
+  - host: beatjunkies.tv
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  - host: www.ttm-dj.com
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]
+
+  - host: www.youtube.com
+    rules:
+      - schemes: [https]
+        methods: [GET, HEAD]

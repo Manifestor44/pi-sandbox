@@ -1,6 +1,6 @@
 # Work Mode with public IPv4 (opt-in)
 
-[Offline Work Mode](../README.md#work-mode-offline) remains the default. This is a separate foreground launcher, **not** a Compose override or a `sandbox` subcommand. It implements [ADR 0003](adr/0003-use-filtered-rootless-pasta-for-work-mode.md) for public IPv4 TCP and UDP, including DNS. There is no domain or destination allowlist, proxy, TLS interception, provider setup, image build or global forwarding change. IPv6 is not supported.
+[Offline Work Mode](../README.md#work-mode-offline) remains the default. This is a separate foreground launcher, **not** a Compose override or a `sandbox` subcommand. It implements [ADR 0003](adr/0003-use-filtered-rootless-pasta-for-work-mode.md) for public IPv4 TCP and UDP, including DNS. There is no domain or destination allowlist, proxy, TLS interception, image build or global forwarding change. IPv6 is not supported. The launcher does not configure providers; [native ChatGPT sign-in](#native-chatgpt-oauth) is optional.
 
 ## Host prerequisites and trust
 
@@ -61,6 +61,31 @@ The [host acceptance record](adr/0003-use-filtered-rootless-pasta-for-work-mode.
 - For a dynamic WAN hairpin path, use a known test service and the gateway's current public address. Confirm failure from Work and corroborate it with gateway rule state, counters or logs; a namespace block or a timeout alone does not demonstrate gateway enforcement. On a test gateway, repeat after a controlled WAN address change to verify that the protection follows the address.
 - In a throwaway session only, have a host administrator verify the container PID and network namespace differ from the host and Strict. Inspect `nft list table inet pi_work` and `tc -s filter show dev TAP egress` **inside that network namespace**. Removing only its `pi_work` table must prevent new public connections immediately; the guard then fails and ends the session. Never flush the host ruleset. A new launch must create a new namespace and install fresh filters.
 - On a test host, confirm that unrelated link notifications leave lease renewals running. Then test a policy change or a real network transition: the session should exit rather than carry the previous policy into the next network. No wrapper or Strict restart is needed.
+
+## Native ChatGPT OAuth
+
+Use Pi's built-in `openai` sign-in with a fresh authorization from an approved account. Work Online goes directly to OpenAI. Strict's OAuth proxy fix (`6f26dd4`) does not apply to this path. Do not copy or mount Strict's Pi state, `auth.json`, or proxy credentials into Work.
+
+### Host acceptance with Pi 1.10.0
+
+| Check | Result |
+| --- | --- |
+| Headless ChatGPT sign-in without publishing or forwarding a port | Passed |
+| Private permissions on `auth.json` | Passed |
+| Credentials survive container exit and a new Work session for the same workspace | Passed |
+| Real model request using the stored OAuth credential | Passed |
+| A second workspace does not inherit the credential | Passed |
+| Automatic token renewal | **Not yet verified.** Persistence and a successful model request do not prove renewal after expiry. |
+
+### Credential boundary
+
+Pi stores access and refresh tokens as readable JSON in `/home/dev/.pi/agent/auth.json`. Mode `0600` does not hide them from `dev`: Pi, tools, extensions, and other processes running as that user can read or replace them. They can also send the tokens over Work Online's public egress. Offline Work for the **same** workspace mounts the same state volume and can read the stored tokens too. Use a disposable workspace and a dedicated test account for acceptance. Do not print tokens or include the credential file in logs, backups without secret protection, or Git.
+
+### Repeat the host check
+
+1. Start a fresh Work workspace in a private terminal. Check `pi --version` for `1.10.0`. In the Work shell, run `export PI_CODING_AGENT_DIR=/home/dev/.pi/agent`, unset `OPENAI_API_KEY` and `PI_OAUTH_CALLBACK_HOST`, and run `pi auth check --provider openai --no-refresh --json`. Expect `not_ready`. Run `pi auth login openai --no-browser`. Open the printed authorization link in a trusted browser outside Work. If the browser cannot reach the loopback callback, paste the **full** final redirect URL only into the waiting Pi prompt. No port needs to be opened or forwarded. Do not record the redirect URL.
+2. Check `stat -c '%a %u' /home/dev/.pi/agent/auth.json` for mode `600` and owner UID `1000`, without reading its contents. Exit the container without logging out. Relaunch the **same** workspace, use the same environment, and repeat the auth check. Expect `ready` with `authType: "oauth"`. Make one harmless request with an `openai` model, with tools disabled. Repeat the auth check in a second fresh workspace and expect `not_ready`.
+3. To verify renewal separately, retry a model request after the access token naturally expires, without signing in again or editing the credential file. After testing, use `pi auth logout openai` in the authenticated workspace to remove the local credential. Logout does not revoke the provider authorization; revoke it at the provider where available and remove only the disposable Work state and workspace.
 
 ## What the boundary covers
 

@@ -20,17 +20,10 @@ domains:
         on_existing_header: replace
 
   - host: api.openai.com
+    merge_mode: replace
     rules:
       - schemes: [https]
         methods: [GET, POST, HEAD]
-    transform:
-      request:
-        headers:
-          Authorization:
-            secret: openai_api_key
-            transform:
-              type: bearer
-        on_existing_header: replace
 
   - host: generativelanguage.googleapis.com
     rules:

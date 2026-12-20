@@ -26,6 +26,7 @@ tests/static_test.sh
 tests/sandbox_test.sh
 tests/entrypoint_test.sh
 tests/work_mode_test.sh  # uses yq and jq from the base image
+python3 -IB tests/work_online_test.py
 git diff --check
 git status --short
 ```

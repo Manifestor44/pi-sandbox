@@ -177,6 +177,8 @@ Strict Mode persists `/home/dev/.pi` in the `pi-state` volume and applies user m
 
 ## Work Mode (offline)
 
+Offline remains the default. For the separate, opt-in host launcher see [Work Mode with public IPv4](docs/work-online.md). Never enable networking by editing the offline Compose file.
+
 Use `compose/work.yml` **alone**, not as a Strict override. It runs the existing local Pi image without the Strict entrypoint, proxy, firewall or network access. No provider login is needed. It neither reads nor changes the active workspace. See [ADR 0002](docs/adr/0002-separate-offline-work-mode.md).
 
 The only host bind is the writable workspace. Choose a directory without secrets or sockets: **everything inside it is visible**, including ignored files. Host Pi data, dotfiles, provider secrets and the Podman socket are not mounted. Podman's automatic proxy environment variables are explicitly cleared.
@@ -230,6 +232,7 @@ tests/static_test.sh
 tests/sandbox_test.sh
 tests/entrypoint_test.sh
 tests/work_mode_test.sh  # uses mikefarah/yq and jq from the base image
+python3 -IB tests/work_online_test.py  # no Podman or sudo
 ```
 
 Then run the host smoke test, which requires real Fish, Podman, and `podman-compose`:

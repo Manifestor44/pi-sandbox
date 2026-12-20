@@ -20,7 +20,7 @@ _Avoid_: Workspace, sandbox repository
 The default shared runtime with policy-controlled network access.
 
 **Work Mode**:
-A separate offline runtime with Pi state dedicated to one workspace.
+A separate runtime with Pi state dedicated to one workspace.
 
 **Active workspace**:
 The workspace currently selected for Strict Mode.

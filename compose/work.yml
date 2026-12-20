@@ -1,0 +1,39 @@
+# Standalone: never merge with the Strict Compose layers.
+name: pi-work-${WORKSPACE_ID:?Set WORKSPACE_ID}
+services:
+  agent:
+    image: pi-agent:${TAG:-local}
+    pull_policy: never
+    # The image entrypoint requires the Strict firewall and its capabilities.
+    entrypoint: ["/bin/sleep"]
+    command: ["infinity"]
+    init: true # Forward SIGTERM to sleep instead of running sleep as PID 1.
+    userns_mode: "keep-id:uid=1000,gid=1000"
+    user: dev
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges
+    network_mode: none
+    # Podman otherwise forwards host proxy settings, possibly with credentials.
+    environment:
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - FTP_PROXY=
+      - ALL_PROXY=
+      - NO_PROXY=
+      - http_proxy=
+      - https_proxy=
+      - ftp_proxy=
+      - all_proxy=
+      - no_proxy=
+    working_dir: /workspace
+    volumes:
+      - type: bind
+        source: ${WORKSPACE_ROOT:?Set WORKSPACE_ROOT}
+        target: /workspace
+        bind:
+          create_host_path: false
+      - pi-state:/home/dev/.pi
+volumes:
+  pi-state:
+    name: pi-work-${WORKSPACE_ID:?Set WORKSPACE_ID}-pi-state

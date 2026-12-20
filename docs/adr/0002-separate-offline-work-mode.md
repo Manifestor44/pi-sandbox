@@ -1,0 +1,3 @@
+# Keep Work Mode separate and offline
+
+Work Mode reuses the Pi image but starts `sleep infinity` through a standalone Compose file: the inherited entrypoint requires firewall privileges and must continue to fail closed in Strict Mode. Rootless Podman drops all capabilities and disables networking until a separate isolation mechanism is available, so Work Mode needs neither the proxy nor its secrets. Only the workspace is bind-mounted; a named Pi volume keyed by the canonical workspace path keeps state across restarts without sharing it with Strict Mode or another workspace, at the cost of starting fresh after a move.

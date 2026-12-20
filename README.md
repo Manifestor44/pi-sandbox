@@ -1,8 +1,8 @@
 # Pi Sandbox
 
-A Pi-only, Podman-based workspace sandbox derived from [Agent Sandbox](https://github.com/mattolson/agent-sandbox). One shared agent/proxy runtime is retargeted between registered host workspaces.
+A Pi-only, Podman-based workspace sandbox derived from [Agent Sandbox](https://github.com/mattolson/agent-sandbox). The `sandbox` commands use **Strict Mode**: one shared agent/proxy runtime is retargeted between registered host workspaces. [Work Mode](#work-mode-offline) runs separately.
 
-## Boundaries
+## Strict Mode boundaries
 
 - The selected host workspace is writable at `/workspace`.
 - Direct agent egress is blocked by an in-container firewall.
@@ -173,7 +173,52 @@ sandbox proxy-logs
 
 ## Pi data
 
-The runtime persists `/home/dev/.pi` in the `pi-state` volume and applies user mounts from `~/.local/share/pi` in `compose/user.agent.pi.override.yml`. This state is intentionally shared when switching workspaces.
+Strict Mode persists `/home/dev/.pi` in the `pi-state` volume and applies user mounts from `~/.local/share/pi` in `compose/user.agent.pi.override.yml`. This state is intentionally shared when switching workspaces.
+
+## Work Mode (offline)
+
+Use `compose/work.yml` **alone**, not as a Strict override. It runs the existing local Pi image without the Strict entrypoint, proxy, firewall or network access. No provider login is needed. It neither reads nor changes the active workspace. See [ADR 0002](docs/adr/0002-separate-offline-work-mode.md).
+
+The only host bind is the writable workspace. Choose a directory without secrets or sockets: **everything inside it is visible**, including ignored files. Host Pi data, dotfiles, provider secrets and the Podman socket are not mounted. Podman's automatic proxy environment variables are explicitly cleared.
+
+First host test from the sandbox repository, in Bash, as a non-root user. Replace `my-project` with an existing test workspace. Always derive `WORKSPACE_ID` from the resolved path as shown; reusing an ID shares its state.
+
+```bash
+(
+  set -euo pipefail
+  test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+  export TAG=local
+  podman image exists "pi-agent:$TAG"
+  WORKSPACE_ROOT=$(realpath -e -- "$HOME/Projects/my-project")
+  test -d "$WORKSPACE_ROOT"
+  WORKSPACE_ID=$(printf '%s' "$WORKSPACE_ROOT" | sha256sum)
+  WORKSPACE_ID=${WORKSPACE_ID:0:24}
+  export WORKSPACE_ROOT WORKSPACE_ID
+  work=(podman-compose -p "pi-work-$WORKSPACE_ID" -f compose/work.yml)
+  "${work[@]}" config
+  "${work[@]}" up -d --force-recreate
+  trap 'time "${work[@]}" down' EXIT
+  "${work[@]}" exec -T agent sh -ec '
+    ps -p 1 -o args=
+    test "$(id -un)" = dev
+    test "$PWD" = /workspace
+    test -w /workspace
+    test -w /home/dev/.pi
+    test "$(ls /sys/class/net)" = lo
+    grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+    pi --version
+  '
+  "${work[@]}" exec agent zsh
+)
+```
+
+Exit the shell to run the timed `down`. The named volume `pi-work-<id>-pi-state` survives `down` (without `-v`). Create a file under `~/.pi` to check that it survives a restart but is absent in a different workspace. Moving a workspace changes its ID.
+
+### Host verification results
+
+The initial rootless host test confirmed Pi 1.10.0 running as `dev` (UID/GID 1000), only loopback networking, zero `CapEff` and `CapBnd`, and `NoNewPrivs: 1`. Workspace writes and Pi state survived `down` and restart. Strict Mode and Work Mode ran concurrently.
+
+The initial `down` hit the 10-second SIGTERM timeout. Work Mode now requests `init: true`, which `podman-compose` passes as `--init` (verified in versions 1.0.6 and 1.6.0). This uses Podman's host-provided container init to forward SIGTERM to `sleep`. The host retest confirmed PID 1 was `/run/podman-init -- /bin/sleep infinity` and `down` completed in 0.639 seconds without SIGKILL.
 
 ## Verification
 
@@ -184,6 +229,7 @@ bash -n scripts/*.sh tests/*.sh
 tests/static_test.sh
 tests/sandbox_test.sh
 tests/entrypoint_test.sh
+tests/work_mode_test.sh  # uses mikefarah/yq and jq from the base image
 ```
 
 Then run the host smoke test, which requires real Fish, Podman, and `podman-compose`:

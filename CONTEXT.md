@@ -1,6 +1,6 @@
 # Pi Sandbox
 
-A Pi-only sandbox that attaches one host workspace at a time to a shared, policy-constrained runtime.
+A Pi-only sandbox with a shared Strict Mode and a workspace-specific Work Mode.
 
 ## Language
 
@@ -13,11 +13,17 @@ A host project directory mounted into the agent container at `/workspace`.
 _Avoid_: Project, repository
 
 **Runtime**:
-The shared isolated environment containing the Pi agent and its network boundary.
+The isolated environment containing the Pi agent and its network boundary.
 _Avoid_: Workspace, sandbox repository
 
+**Strict Mode**:
+The default shared runtime with policy-controlled network access.
+
+**Work Mode**:
+A separate offline runtime with Pi state dedicated to one workspace.
+
 **Active workspace**:
-The workspace currently attached to the runtime.
+The workspace currently selected for Strict Mode.
 _Avoid_: Active project, target
 
 **Workspace registration**:

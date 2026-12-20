@@ -25,6 +25,7 @@ bash -n scripts/*.sh tests/*.sh
 tests/static_test.sh
 tests/sandbox_test.sh
 tests/entrypoint_test.sh
+tests/work_mode_test.sh  # uses yq and jq from the base image
 git diff --check
 git status --short
 ```

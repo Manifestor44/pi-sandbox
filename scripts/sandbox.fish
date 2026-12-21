@@ -57,12 +57,30 @@ function sandbox --description 'Manage the Pi sandbox runtime and workspaces'
         return $status
     end
 
+    if test "$action" = work
+        if test (count $argv) -eq 1; or begin
+            test "$subcommand" = online; and test (count $argv) -eq 2
+        end
+            set -l selected (__pi_sandbox_select_workspace "$backend"); or return $status
+            set -a argv "$selected"
+        end
+    end
+
     command "$backend" $argv
+end
+
+function __pi_sandbox_work_arguments
+    set -l words (commandline -opc)
+    test (count $words) -ge 2; and test "$words[2]" = work; or return 1
+    test (count $words) -eq 2; and return 0
+    test "$argv[1]" = path; and test (count $words) -eq 3; and test "$words[3]" = online
 end
 
 complete -c sandbox -f
 complete -c sandbox -n '__fish_use_subcommand' \
-    -a 'workspace ws start stop up down restart recreate build rebuild rebuild-no-cache shell logs proxy-logs proxy-reload status ps validate cleanup help'
+    -a 'workspace ws work start stop up down restart recreate build rebuild rebuild-no-cache shell logs proxy-logs proxy-reload status ps validate cleanup help'
+complete -c sandbox -n '__pi_sandbox_work_arguments mode' -a online -d 'Open Work with public IPv4'
+complete -c sandbox -n '__pi_sandbox_work_arguments path' -a '(__fish_complete_directories (commandline -ct))'
 complete -c sandbox -n '__fish_seen_subcommand_from workspace ws; and not __fish_seen_subcommand_from add remove rm list ls current use help' \
     -a 'add remove list current use help'
 complete -c sandbox -n '__fish_seen_subcommand_from build rebuild rebuild-no-cache' \

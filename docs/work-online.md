@@ -1,6 +1,6 @@
 # Work Mode with public IPv4 (opt-in)
 
-[Offline Work Mode](../README.md#work-mode-offline) remains the default. This is a separate foreground launcher, **not** a Compose override or a `sandbox` subcommand. It implements [ADR 0003](adr/0003-use-filtered-rootless-pasta-for-work-mode.md) for public IPv4 TCP and UDP, including DNS. There is no domain or destination allowlist, proxy, TLS interception, image build or global forwarding change. IPv6 is not supported. The launcher does not configure providers; [native ChatGPT sign-in](#native-chatgpt-oauth) is optional.
+[Offline Work Mode](../README.md#work-mode-offline) remains the default. Work Online is a separate foreground launcher, **not** a Compose override. `sandbox work online` delegates to the installed launcher and does not change the active Strict workspace. It implements [ADR 0003](adr/0003-use-filtered-rootless-pasta-for-work-mode.md) for public IPv4 TCP and UDP, including DNS. There is no domain or destination allowlist, proxy, TLS interception, image build or global forwarding change. IPv6 is not supported. The launcher does not configure providers; [native ChatGPT sign-in](#native-chatgpt-oauth) is optional.
 
 ## Host prerequisites and trust
 
@@ -52,9 +52,9 @@ ws=$(mktemp -d)
 '
 ```
 
-For an interactive shell run `"$online" "$ws"` (default `zsh`). Exiting removes that session's container, not the workspace or named volume. Never restart, recreate, or manually `exec` into an online container: launch a new session instead. After a hard crash, inspect the printed session name with `podman inspect NAME` and remove only that abandoned container using `podman rm -f NAME`.
+For an interactive shell run `sandbox work online "$ws"` or call `"$online" "$ws"` directly (default `zsh`). In Fish, omit the path to pick a registered workspace without selecting it in Strict. The wrapper only uses the trusted installation at `/usr/local/libexec/pi-work-online`; if it is missing or untrusted, it stops without installing anything. Exiting removes that session's container, not the workspace or named volume. Never restart, recreate, or manually `exec` into an online container: launch a new session instead. After a hard crash, inspect the printed session name with `podman inspect NAME` and remove only that abandoned container using `podman rm -f NAME`.
 
-The [host acceptance record](adr/0003-use-filtered-rootless-pasta-for-work-mode.md#host-evidence-and-limits) covers the tested site. Repeat the checks below before using real data on a new site or after changing the setup. Record pass, fail or not tested separately for each check; keep live addresses, internal names, gateway rule exports and credentials out of the repository.
+The [launcher host acceptance record](adr/0003-use-filtered-rootless-pasta-for-work-mode.md#host-evidence-and-limits) covers the tested site. The [wrapper host acceptance](../README.md#wrapper-host-acceptance) separately confirms the CLI entry points and unchanged Strict behavior. Repeat the checks below before using real data on a new site or after changing the setup. Record pass, fail or not tested separately for each check; keep live addresses, internal names, gateway rule exports and credentials out of the repository.
 
 - Check zero capability masks and `NoNewPrivs: 1`. Test public IPv4 HTTPS at multiple destinations and DNS, and confirm IPv6 is unreachable. Keep Strict running and compare `sandbox validate`, container IDs and start times before, during and after.
 - Use known listening controls on the host, LAN, VLAN/VPN, another runtime and any statically listed WAN hairpin addresses. Confirm reachability from the appropriate control network, then failure from Work, including via DNS names resolving to those IPs. Check the namespace's `ip daddr @blocked` counter, not just connection timeouts. Test the synthetic `pasta` host and DNS addresses too.

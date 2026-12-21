@@ -31,6 +31,11 @@ Workspace:
   workspace use PATH                Register and select a workspace
   ws ...                            Alias for workspace
 
+Work (does not select a Strict workspace):
+  work PATH [COMMAND...]            Open an offline Work session
+  work online PATH [COMMAND...]     Open Work Online via the installed host launcher
+                                    In Fish, omit PATH to pick a registered workspace
+
 Lifecycle:
   start, up                         Create or reconcile the selected runtime
   stop                              Stop containers without removing them
@@ -376,6 +381,99 @@ workspace_command() {
   esac
 }
 
+work_online() {
+  local launcher=/usr/local/libexec/pi-work-online path owner mode
+  if [[ ! -f $launcher || ! -x $launcher ]]; then
+    error "Work Online launcher not installed: $launcher (see docs/work-online.md)"
+    return 1
+  fi
+  path=$launcher
+  while :; do
+    if [[ -L $path ]] || ! read -r owner mode < <(stat -c '%u %a' -- "$path") ||
+       [[ $owner != 0 || ! $mode =~ ^[0-7]{3,4}$ ]] || (( 8#$mode & 8#22 )); then
+      error "Untrusted Work Online launcher path: $path (see docs/work-online.md)"
+      return 1
+    fi
+    [[ $path != / ]] || break
+    path=${path%/*}
+    path=${path:-/}
+  done
+  exec "$launcher" "$@"
+}
+
+work_offline() (
+  local workspace=$1 digest containers cid network podman_bin
+  shift
+  [[ $# -gt 0 ]] || set -- zsh
+  if ! podman_bin=$(type -P -- "$PODMAN"); then
+    error "Required command not found: $PODMAN"
+    return 127
+  fi
+  require_command "$PODMAN_COMPOSE" || return $?
+  # Compose can change directories before invoking Podman.
+  [[ $podman_bin == /* ]] || podman_bin="$PWD/$podman_bin"
+  export PI_SANDBOX_WORK_PODMAN="$podman_bin"
+  local podman="$SCRIPT_DIR/work-local-podman.sh"
+  local -a tty=()
+  if [[ $("$podman" info --format '{{.Host.Security.Rootless}}') != true ]]; then
+    error 'Offline Work requires local rootless Podman.'
+    return 1
+  fi
+
+  digest=$(printf '%s' "$workspace" | sha256sum) || return 1
+  export WORKSPACE_ROOT="$workspace" WORKSPACE_ID="${digest:0:24}" TAG=local
+  # This is one disposable container, with no Compose pod to clean up.
+  export PODMAN_COMPOSE_IN_POD=false
+  local -a work_compose=("$PODMAN_COMPOSE" --env-file /dev/null --podman-path "$podman"
+    --podman-run-args=--http-proxy=false
+    -p "pi-work-$WORKSPACE_ID" -f "$SANDBOX_ROOT/compose/work.yml")
+  containers=$("${work_compose[@]}" ps -q) || return $?
+  if [[ -n $containers ]]; then
+    error 'An offline Work container already exists for this workspace. End that session or clean up the abandoned container first.'
+    return 1
+  fi
+
+  # Some Compose versions omit network_mode: none. Verify the stopped
+  # container before starting it or running a workspace command.
+  "${work_compose[@]}" up --no-start --no-build --no-recreate || return $?
+  cid=$("${work_compose[@]}" ps -q) || return $?
+  if [[ ! $cid =~ ^[a-f0-9]{12,64}$ ]]; then
+    error 'Expected exactly one newly created offline Work container.'
+    return 1
+  fi
+  trap '"$podman" rm -f "$cid" >/dev/null' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  network=$("$podman" inspect --format '{{.HostConfig.NetworkMode}}' "$cid") || return $?
+  if [[ $network != none ]]; then
+    error 'Offline network isolation was not applied. Use a podman-compose version that supports network_mode: none.'
+    return 1
+  fi
+  "$podman" start "$cid" >/dev/null || return $?
+  [[ ! -t 0 || ! -t 1 ]] || tty=(-t)
+  "$podman" exec -i "${tty[@]}" "$cid" "$@"
+)
+
+work_command() {
+  local mode=offline workspace
+  if [[ ${1:-} == online ]]; then
+    mode=online
+    shift
+  fi
+  case ${1:-} in
+    help|-h|--help) usage; return ;;
+    ''|-*) error 'Usage: sandbox work [online] PATH [COMMAND...]'; return 2 ;;
+  esac
+  workspace=$(validate_workspace "$1") || return 1
+  workspace=$(realpath -e -- "$workspace") || return 1
+  shift
+  if [[ $mode == online ]]; then
+    work_online "$workspace" "$@"
+  else
+    work_offline "$workspace" "$@"
+  fi
+}
+
 append_env_build_arg() {
   local array_name=$1 env_name=$2 build_name=$3 value
   local -n destination=$array_name
@@ -512,6 +610,7 @@ main() {
 
   case "$action" in
     workspace|ws) workspace_command "$@" ;;
+    work) work_command "$@" ;;
     start|up)
       workspace=$(active_workspace) || return 1
       compose "$workspace" up -d

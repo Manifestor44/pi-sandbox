@@ -1,6 +1,6 @@
 # Pi Sandbox
 
-A Pi-only, Podman-based workspace sandbox derived from [Agent Sandbox](https://github.com/mattolson/agent-sandbox). The `sandbox` commands use **Strict Mode**: one shared agent/proxy runtime is retargeted between registered host workspaces. [Work Mode](#work-mode-offline) runs separately.
+A Pi-only, Podman-based workspace sandbox derived from [Agent Sandbox](https://github.com/mattolson/agent-sandbox). **Strict Mode** uses one shared agent/proxy runtime retargeted between registered host workspaces. `sandbox work` opens a separate [Work Mode](#work-mode-offline) session.
 
 ## Strict Mode boundaries
 
@@ -177,48 +177,47 @@ Strict Mode persists `/home/dev/.pi` in the `pi-state` volume and applies user m
 
 ## Work Mode (offline)
 
-Offline remains the default. For the separate, opt-in host launcher see [Work Mode with public IPv4](docs/work-online.md). Never enable networking by editing the offline Compose file.
+```fish
+sandbox work                             # Pick a registered workspace; stay offline
+sandbox work ~/Projects/my-project       # Use this path without registering or selecting it in Strict
+sandbox work ~/Projects/my-project pi    # Run a command instead of opening zsh
+sandbox work online                      # Explicit opt-in; pick a workspace
+sandbox work online ~/Projects/my-project
+```
 
-Use `compose/work.yml` **alone**, not as a Strict override. It runs the existing local Pi image without the Strict entrypoint, proxy, firewall or network access. No provider login is needed. It neither reads nor changes the active workspace. See [ADR 0002](docs/adr/0002-separate-offline-work-mode.md).
+Only Fish supplies the picker. With `scripts/sandbox.sh`, pass the workspace path explicitly. Neither mode changes the active Strict workspace or its runtime. Do not run multiple Work sessions for the same workspace concurrently.
+
+Offline Work uses `compose/work.yml` **alone**, not as a Strict override. It uses the existing `pi-agent:local` image and refuses to start the container unless Podman reports network mode `none`. No provider login is needed. See [ADR 0002](docs/adr/0002-separate-offline-work-mode.md). For explicit IPv4 access, `sandbox work online` uses the [installed host launcher](docs/work-online.md). It does not install it or fall back to a checkout copy. Never enable networking by editing the offline Compose file.
 
 The only host bind is the writable workspace. Choose a directory without secrets or sockets: **everything inside it is visible**, including ignored files. Host Pi data, dotfiles, provider secrets and the Podman socket are not mounted. Podman's automatic proxy environment variables are explicitly cleared.
 
-First host test from the sandbox repository, in Bash, as a non-root user. Replace `my-project` with an existing test workspace. Always derive `WORKSPACE_ID` from the resolved path as shown; reusing an ID shares its state.
+Run a host smoke test as the normal Podman user from the sandbox repository. Replace `my-project` with an existing disposable workspace:
 
 ```bash
-(
-  set -euo pipefail
-  test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
-  export TAG=local
-  podman image exists "pi-agent:$TAG"
-  WORKSPACE_ROOT=$(realpath -e -- "$HOME/Projects/my-project")
-  test -d "$WORKSPACE_ROOT"
-  WORKSPACE_ID=$(printf '%s' "$WORKSPACE_ROOT" | sha256sum)
-  WORKSPACE_ID=${WORKSPACE_ID:0:24}
-  export WORKSPACE_ROOT WORKSPACE_ID
-  work=(podman-compose -p "pi-work-$WORKSPACE_ID" -f compose/work.yml)
-  "${work[@]}" config
-  "${work[@]}" up -d --force-recreate
-  trap 'time "${work[@]}" down' EXIT
-  "${work[@]}" exec -T agent sh -ec '
-    ps -p 1 -o args=
-    test "$(id -un)" = dev
-    test "$PWD" = /workspace
-    test -w /workspace
-    test -w /home/dev/.pi
-    test "$(ls /sys/class/net)" = lo
-    grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
-    pi --version
-  '
-  "${work[@]}" exec agent zsh
-)
+scripts/sandbox.sh work "$HOME/Projects/my-project" sh -ec '
+  ps -p 1 -o args=
+  test "$(id -un)" = dev
+  test "$PWD" = /workspace
+  test -w /workspace
+  test -w /home/dev/.pi
+  test "$(ls /sys/class/net)" = lo
+  grep -Eq "^CapEff:[[:space:]]+0+$" /proc/self/status
+  grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
+  pi --version
+'
 ```
 
-Exit the shell to run the timed `down`. The named volume `pi-work-<id>-pi-state` survives `down` (without `-v`). Create a file under `~/.pi` to check that it survives a restart but is absent in a different workspace. Moving a workspace changes its ID.
+When the command exits, the wrapper removes the offline container but preserves the workspace and the named volume `pi-work-<id>-pi-state`. The ID is derived from the canonical workspace path, just as in Work Online. Moving the workspace changes its ID. Create a file under `~/.pi` to check that it survives a new session but is absent in a different workspace.
 
-### Host verification results
+### Wrapper host acceptance
 
-The initial rootless host test confirmed Pi 1.10.0 running as `dev` (UID/GID 1000), only loopback networking, zero `CapEff` and `CapBnd`, and `NoNewPrivs: 1`. Workspace writes and Pi state survived `down` and restart. Strict Mode and Work Mode ran concurrently.
+The operator confirmed the wrapper on Podman 6.2.1 with podman-compose 1.6.0. `sandbox work` opened Offline Work, and `sandbox work online` opened Work Online through the installed launcher. The active Strict workspace did not change, and all `sandbox validate` checks passed.
+
+The initial attempt failed because podman-compose placed `--remote=false` after the Podman subcommand. The accepted Offline Work path sets that flag before the subcommand and still requires rootless Podman.
+
+### Host verification of the standalone Compose runtime
+
+Before the wrapper integration, the initial rootless host test confirmed Pi 1.10.0 running as `dev` (UID/GID 1000), only loopback networking, zero `CapEff` and `CapBnd`, and `NoNewPrivs: 1`. Workspace writes and Pi state survived `down` and restart. Strict Mode and Work Mode ran concurrently.
 
 The initial `down` hit the 10-second SIGTERM timeout. Work Mode now requests `init: true`, which `podman-compose` passes as `--init` (verified in versions 1.0.6 and 1.6.0). This uses Podman's host-provided container init to forward SIGTERM to `sleep`. The host retest confirmed PID 1 was `/run/podman-init -- /bin/sleep infinity` and `down` completed in 0.639 seconds without SIGKILL.
 

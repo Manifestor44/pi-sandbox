@@ -607,6 +607,9 @@ def session(podman, tmp, root, command):
         '--mount', f'type=bind,src={source},dst={target},ro,bind-nonrecursive')]
     expected_mounts = {'/workspace': ('bind', str(root), True), '/home/dev/.pi': ('volume', volume, True)}
     expected_mounts.update({target: ('bind', str(source), False) for source, target in shared})
+    # Match Offline Compose: implicit creation uses the container's mapped
+    # root owner, preventing host traversal of a fresh 0700 volume.
+    run(*podman, 'volume', 'create', '--ignore', volume)
     cid = run(*podman, 'create', '--name', tmp.name, '--cidfile', str(tmp / 'cid'),
               '--pull=never', '--restart=no', '--network', net,
               '--dns', config['dns'], '--dns-search=.', '--no-hosts', '--http-proxy=false', '--init',

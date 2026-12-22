@@ -349,8 +349,8 @@ class StartupTests(unittest.TestCase):
         self.home = Path(temp.name)
         self.project = self.home / 'work project'
         self.project.mkdir()
-        self.volume_path = self.home / 'volume'
-        self.volume_path.mkdir()
+        self.volume_path = self.home / 'volume/_data'
+        self.volume_path.mkdir(parents=True)
         environment = patch.dict(os.environ, HOME=temp.name)
         environment.start()
         self.addCleanup(environment.stop)
@@ -371,7 +371,8 @@ class StartupTests(unittest.TestCase):
 
     def launch(self, handshake='installed\nverified\n', inodes=('1', '1', '1', '1'),
                inspect_shared=(), extra_mounts=(), nested_mount=None, mount_drift=(),
-               effective_drift=None, running_mounts=(), workspace_alias=False, host_variant=False):
+               effective_drift=None, running_mounts=(), workspace_alias=False, host_variant=False,
+               fresh_volume=False):
         cid = 'a' * 64
         running = {f'{i + 11:064x}': (str(12345 + i), raw) for i, raw in enumerate(running_mounts)}
         self.checked_running = []
@@ -379,17 +380,26 @@ class StartupTests(unittest.TestCase):
         states = iter(('initialized', 'initialized', 'running', 'running'))
         inodes = iter(inodes)
         self.steps = []
+        volume_uid = None if fresh_volume else 0  # UID as seen in podman unshare.
 
         def podman(program, action, *args):
+            nonlocal volume_uid
             self.assertEqual(program, 'podman')
             self.steps.append(action)
             if action == 'ps':
                 self.assertEqual(args, ('--no-trunc', '--filter', 'status=running', '--format', '{{.ID}}'))
                 return '\n'.join(running)
             if action == 'volume':
-                self.assertEqual(args[-1], volume)
+                if args[0] == 'create':
+                    self.assertEqual(args, ('create', '--ignore', volume))
+                    if volume_uid is None:
+                        volume_uid = 0
+                    return volume
+                self.assertEqual(args, ('inspect', '--format', '{{.Mountpoint}}', volume))
                 return str(self.volume_path)
             if action == 'create':
+                if volume_uid is None:
+                    volume_uid = 1  # Implicit creation with keep-id, as observed on the host.
                 self.assertIn('--cap-drop=ALL', args)
                 self.assertIn('--security-opt=no-new-privileges', args)
                 self.assertIn('--pull=never', args)
@@ -444,6 +454,14 @@ class StartupTests(unittest.TestCase):
                 raise PermissionError(errno.EACCES, 'Permission denied', str(path))
             return raw
 
+        lstat = os.lstat
+
+        def state_lstat(path, *args, **kwargs):
+            # The rootless host user cannot traverse the implicit volume's 0700 parent.
+            if volume_uid == 1 and self.volume_path.parent in Path(path).parents:
+                raise PermissionError(errno.EACCES, 'Permission denied', path)
+            return lstat(path, *args, **kwargs)
+
         kernel_mounts = work.host_mounts()
         if nested_mount:
             kernel_mounts.append(work.Mount('0:123', Path('/'), nested_mount, 'rw', 100000,
@@ -455,6 +473,7 @@ class StartupTests(unittest.TestCase):
         with patch.object(work, 'site_config', return_value=CONFIG), patch.object(work, 'run', side_effect=podman), \
              patch.object(work, 'host_mounts', return_value=kernel_mounts), \
              patch.object(work, 'process_start', return_value='123'), patch.object(Path, 'read_bytes', read_proc), \
+             patch.object(os, 'lstat', state_lstat), \
              patch.object(work.sp, 'check_output', side_effect=kernel_probe), patch.object(work.sp, 'Popen') as popen:
             watcher = popen.return_value.__enter__.return_value
             watcher.stdout = io.StringIO(handshake)
@@ -473,6 +492,9 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(client[-1], 'zsh')
         self.assertLess(self.steps.index('init'), self.steps.index('start'))
         self.assertLess(self.steps.index('start'), self.steps.index('exec'))
+
+    def test_online_first_can_access_fresh_state_volume(self):
+        self.assertEqual(self.launch(fresh_volume=True), 0)
 
     def test_opt_in_mounts_only_content_and_baseline_then_can_opt_out(self):
         self.enable_shared_resources()

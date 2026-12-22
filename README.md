@@ -168,6 +168,22 @@ podman --remote=false tag "$rollback" localhost/pi-agent:local
 
 Use the updated tag in place of `local` if you chose a different `TAG`. A first install has no previous image at that tag to restore. If Strict had been left running on an older image, the command prints a separate Strict rollback reference before restarting it. A failed Strict restart or smoke check leaves the verified image tag installed; rollback is manual. Restart Strict separately when ready, using the same `TAG`. Image rollback does not revert changes already written to persistent state.
 
+#### Pi update host acceptance
+
+The host operator reported a successful update from Pi `1.10.0` to `1.11.0`. The Dockerfile default remains `1.10.0`.
+
+| Check | Result |
+| --- | --- |
+| Build cache | A repeat build used cached layers throughout. |
+| Strict confirmation | Declining left Strict running without a restart. Confirming restarted Strict successfully. |
+| Work sessions | Both running Work containers were unchanged. New Offline and Online Work sessions used Pi `1.11.0`. |
+| Image rollback | Retagging restored `1.10.0` and then switched back to `1.11.0`, without a build in either direction. |
+| Persistent state | Test files in Strict and Work state survived. |
+| Fish completion | Completion for `sandbox update pi` worked. |
+| Final Strict validation | All `sandbox validate` checks passed. |
+
+**Observed limits:** Strict shutdown used the `SIGKILL` fallback. One restart briefly reported `CA: FAIL`; the final validation passed. The state-file checks did not cover a full history migration.
+
 ## Provider secrets
 
 Create the host secret directory with restrictive permissions:

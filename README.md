@@ -234,6 +234,21 @@ These are live read-only binds, not immutable snapshots. Before opting in, Work 
 
 **Host acceptance:** With the marker absent, run both modes in a disposable workspace and confirm only the workspace bind and its Pi volume are present. With sharing enabled, an old Strict instance with writable skills must block Work. After the approved Strict recreate, start each Work mode separately and check `podman inspect` for exactly three additional binds with `RW: false`. In each Work container, check the exact targets and flags (e.g. `findmnt -no TARGET,OPTIONS -T /home/dev/.pi/agent/APPEND_SYSTEM.md`) and compare `stat -Lc '%d:%i'` at each target with the corresponding host source. Check Pi discovery without login or a model request, and the absence of checkout metadata and the Strict status bar. Use a harmless state file to verify persistence across both modes and isolation from a second workspace. Remove the marker and repeat the two-mount check. Repeat the [network checks for Work Online](docs/work-online.md#run-and-verify-on-the-host) with sharing enabled; Offline still must have only loopback, and Work must not change the active Strict workspace or restart Strict.
 
+Also test a direct Work Online start in a fresh disposable workspace with no existing Work state volume. Do not start Offline Work there first. Verify that `/home/dev/.pi` is writable.
+
+#### Shared-resources host acceptance
+
+The host operator reported these results:
+
+| Check | Result |
+| --- | --- |
+| Sharing, Strict integration, and network checks above | Passed on `bb19345`. No full rerun after `2956ab5` was reported. |
+| Work Online first in a fresh workspace | Failed with `Errno 13` on `bb19345`; passed with `2956ab5`. |
+| ChatGPT OAuth sign-in and model requests | Not retested in the reported acceptance. |
+| Automatic OAuth token renewal | Not verified; see the [separate OAuth acceptance record](docs/work-online.md#native-chatgpt-oauth). |
+
+The first-start failure came from Podman implicitly creating the private volume with the container's mapped root owner. The fix creates a missing volume explicitly as the rootless Podman user before container creation, matching Offline Work. It does not repair existing volumes or relax permission, mount, or network checks.
+
 ### Wrapper host acceptance
 
 The operator confirmed the wrapper on Podman 6.2.1 with podman-compose 1.6.0. `sandbox work` opened Offline Work, and `sandbox work online` opened Work Online through the installed launcher. The active Strict workspace did not change, and all `sandbox validate` checks passed.

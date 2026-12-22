@@ -27,4 +27,23 @@ yq -o=json '.' compose/work.yml | jq -e --arg image "$(yq '.services.agent.image
   )
 ' >/dev/null || { echo 'Work Mode isolation check failed.' >&2; exit 1; }
 
+yq -o=json '.' compose/work.shared-resources.yml | jq -e '
+  (keys == ["services"]) and (.services | keys == ["agent"]) and
+  (.services.agent | keys == ["volumes"]) and
+  (.services.agent.volumes == ([
+    ["skills/karpathy-skills/skills", "/home/dev/.agents/skills/karpathy"],
+    ["skills/mattpocock-skills/skills", "/home/dev/.agents/skills/mattpocock"],
+    ["agent/APPEND_SYSTEM.md", "/home/dev/.pi/agent/APPEND_SYSTEM.md"]
+  ] | map({type: "bind", source: ("${WORK_SHARED_PI_ROOT:?Set WORK_SHARED_PI_ROOT}/" + .[0]),
+           target: .[1], read_only: true, bind: {create_host_path: false}})))
+' >/dev/null || { echo 'Work shared-resource isolation check failed.' >&2; exit 1; }
+
+yq -o=json '.services.agent.volumes' compose/user.agent.pi.override.yml | jq -e '
+  . == [
+    "${HOME}/.local/share/pi/agent/APPEND_SYSTEM.md:/home/dev/.pi/agent/APPEND_SYSTEM.md:ro",
+    "${HOME}/.local/share/pi/skills:/home/dev/.pi/agent/skills:ro",
+    "${HOME}/.local/share/pi/agent:/home/dev/.pi/agent:rw"
+  ]
+' >/dev/null || { echo 'Strict shared-resource mount check failed.' >&2; exit 1; }
+
 echo 'Work Mode isolation checks passed.'

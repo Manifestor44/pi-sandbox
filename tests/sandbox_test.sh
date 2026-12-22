@@ -13,7 +13,8 @@ export PI_SANDBOX_ENV_FILE="$TEST_ROOT/legacy.env"
 export PATH="$TEST_ROOT/bin:$PATH"
 export STUB_LOG="$TEST_ROOT/commands.log"
 export STUB_WORK_CREATED="$TEST_ROOT/work-container"
-mkdir -p "$HOME" "$TEST_ROOT/bin" "$TEST_ROOT/data/projects/alpha" "$TEST_ROOT/data/projects/beta"
+export STUB_STATE_VOLUME="$TEST_ROOT/work-pi-state" STUB_MOUNT_FIXTURE="$REPO_ROOT/tests/work_mount_fixture.py"
+mkdir -p "$HOME" "$TEST_ROOT/bin" "$TEST_ROOT/data/projects/alpha" "$TEST_ROOT/data/projects/beta" "$STUB_STATE_VOLUME"
 ln -s "$TEST_ROOT/data/projects" "$HOME/Projects"
 : > "$STUB_LOG"
 
@@ -82,16 +83,40 @@ case "${1:-}" in
       exit 125
     fi
     [[ $local_mode == 1 ]] || { printf 'Expected explicit local Podman\n' >&2; exit 125; }
+    [[ ${2:-} != --no-trunc ]] || exit 0 # no other running sandboxes
     if [[ -f $STUB_WORK_CREATED ]]; then
       printf '%s\n' 0123456789ab
     fi
     ;;
   info) printf '%s\n' "${STUB_ROOTLESS:-true}" ;;
-  exec) exit "${STUB_EXEC_STATUS:-0}" ;;
+  volume) printf '%s\n' "$STUB_STATE_VOLUME" ;;
+  exec)
+    if [[ ${2:-} == --workdir && ${5:-} == /bin/sh ]]; then
+      exec python3 -IB "$STUB_MOUNT_FIXTURE" "$WORKSPACE_ROOT" "$STUB_STATE_VOLUME" "$HOME" \
+        "${STUB_SHARED_MOUNTS:-0}" "${STUB_EFFECTIVE_DRIFT:-}"
+    fi
+    exit "${STUB_EXEC_STATUS:-0}"
+    ;;
   rm) rm -f "$STUB_WORK_CREATED" ;;
   inspect)
     if [[ $* == *'HostConfig.NetworkMode'* ]]; then
       printf '%s\n' "${STUB_WORK_NETWORK:-none}"
+    elif [[ $* == *'.Mounts'* ]]; then
+      mount_row() {
+        printf '%s %s %s %s\n' "$(hex "$1")" "$(hex "$2")" "$3" "$(hex "$4")"
+      }
+      hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+      mount_row bind /workspace true "$WORKSPACE_ROOT"
+      mount_row volume /home/dev/.pi true "pi-work-$WORKSPACE_ID-pi-state"
+      if [[ ${STUB_SHARED_MOUNTS:-0} == 1 ]]; then
+        base="$HOME/.local/share/pi"
+        mount_row bind /home/dev/.agents/skills/karpathy false "$base/skills/karpathy-skills/skills"
+        mount_row bind /home/dev/.agents/skills/mattpocock "${STUB_SKILLS_RW:-false}" "${STUB_SKILLS_SOURCE:-$base/skills/mattpocock-skills/skills}"
+        mount_row bind /home/dev/.pi/agent/APPEND_SYSTEM.md false "$base/agent/APPEND_SYSTEM.md"
+      fi
+      if [[ ${STUB_EXTRA_MOUNT:-0} == 1 ]]; then
+        mount_row bind /unexpected false /unexpected-source
+      fi
     elif [[ $* == *'com.docker.compose.service'* ]]; then
       case "${*: -1}" in
         agent-container) printf '%s\n' agent ;;
@@ -222,6 +247,116 @@ assert_contains 'podman args=--remote=false start 0123456789ab' "$STUB_LOG"
 assert_contains 'podman args=--remote=false exec -i 0123456789ab zsh' "$STUB_LOG"
 assert_contains 'podman args=--remote=false rm -f 0123456789ab' "$STUB_LOG"
 assert_not_contains 'volume rm' "$STUB_LOG"
+assert_not_contains 'work.shared-resources.yml' "$STUB_LOG"
+
+printf '%s\n' 'test: offline Work opt-in adds only the three shared read-only mounts'
+marker="$HOME/.config/pi-sandbox/work-shared-resources"
+base="$HOME/.local/share/pi"
+karpathy="$base/skills/karpathy-skills/skills"
+matt="$base/skills/mattpocock-skills/skills"
+mkdir -p "$(dirname "$marker")" "$karpathy/guidelines" "$matt/review" "$base/agent"
+touch "$marker" "$karpathy/guidelines/SKILL.md" "$matt/review/SKILL.md"
+: > "$STUB_LOG"
+if STUB_SHARED_MOUNTS=1 "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'enabled resources silently started without the baseline'
+fi
+assert_contains 'APPEND_SYSTEM.md' "$TEST_ROOT/rejected"
+assert_not_contains 'up --no-start' "$STUB_LOG"
+touch "$base/agent/APPEND_SYSTEM.md"
+STUB_SHARED_MOUNTS=1 "$BACKEND" work "$alpha" >/dev/null
+assert_contains "-f $REPO_ROOT/compose/work.shared-resources.yml" "$STUB_LOG"
+assert_contains 'podman args=--remote=false start' "$STUB_LOG"
+: > "$STUB_LOG"
+if STUB_SHARED_MOUNTS=1 STUB_WORK_NETWORK=pasta "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'enabled resources weakened offline network isolation'
+fi
+assert_contains 'Offline network isolation was not applied' "$TEST_ROOT/rejected"
+assert_not_contains 'podman args=--remote=false start' "$STUB_LOG"
+
+printf '%s\n' 'test: offline Work refuses to start if sorting the mount list fails'
+: > "$STUB_LOG"
+sort() { return 1; }
+export -f sort
+if STUB_SHARED_MOUNTS=1 "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'Work started after failing to sort the mount list'
+fi
+unset -f sort
+assert_not_contains 'podman args=--remote=false start' "$STUB_LOG"
+
+printf '%s\n' 'test: offline Work rejects an incomplete, altered or additional mount'
+for bad_case in STUB_SHARED_MOUNTS=0 STUB_SKILLS_RW=true STUB_SKILLS_SOURCE=/wrong STUB_EXTRA_MOUNT=1; do
+  : > "$STUB_LOG"
+  if env STUB_SHARED_MOUNTS=1 "$bad_case" "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+    fail "Work accepted unexpected mounts ($bad_case)"
+  fi
+  assert_contains 'Unexpected Offline Work mounts' "$TEST_ROOT/rejected"
+  assert_not_contains 'podman args=--remote=false start' "$STUB_LOG"
+  assert_contains 'podman args=--remote=false rm -f' "$STUB_LOG"
+done
+
+printf '%s\n' 'test: offline Work rejects Git metadata, symlinks and overlapping workspaces when enabled'
+for bad_entry in .git symlink fifo; do
+  case $bad_entry in
+    .git) mkdir "$matt/$bad_entry" ;;
+    symlink) ln -s "$base/agent" "$matt/$bad_entry" ;;
+    fifo) mkfifo "$matt/$bad_entry" ;;
+  esac
+  : > "$STUB_LOG"
+  if STUB_SHARED_MOUNTS=1 "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+    fail "Work shared an invalid skill entry ($bad_entry)"
+  fi
+  assert_contains 'Invalid shared skill entry' "$TEST_ROOT/rejected"
+  assert_not_contains 'up --no-start' "$STUB_LOG"
+  rm -rf -- "$matt/$bad_entry"
+done
+if STUB_SHARED_MOUNTS=1 "$BACKEND" work "$base" >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'Work mounted shared Pi resources via the writable workspace'
+fi
+assert_contains 'overlaps' "$TEST_ROOT/rejected"
+printf '%s\n' 'test: Strict cannot start with a writable shared resource in its workspace'
+printf '%s\n' "$base" > "$TEST_ROOT/overlapping-strict"
+: > "$STUB_LOG"
+if PI_SANDBOX_ACTIVE_WORKSPACE_FILE="$TEST_ROOT/overlapping-strict" "$BACKEND" start >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'Strict started with a writable workspace overlapping shared resources'
+fi
+assert_contains 'Workspace overlaps shared-resource' "$TEST_ROOT/rejected"
+assert_not_contains 'up -d' "$STUB_LOG"
+
+printf '%s\n' 'test: kernel mount drift stops Offline Work before the user command'
+for drift in rw inode nested extra; do
+  : > "$STUB_LOG"
+  if STUB_SHARED_MOUNTS=1 STUB_EFFECTIVE_DRIFT="$drift" "$BACKEND" work "$alpha" true >"$TEST_ROOT/rejected" 2>&1; then
+    fail "Work accepted incorrect kernel mount ($drift)"
+  fi
+  assert_contains 'Unexpected' "$TEST_ROOT/rejected"
+  assert_not_contains 'exec -i' "$STUB_LOG"
+  assert_contains 'podman args=--remote=false rm -f' "$STUB_LOG"
+done
+rm "$marker"
+ln -s "$base/agent/APPEND_SYSTEM.md" "$marker"
+if "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'Work accepted a symlink marker'
+fi
+assert_contains 'Invalid Work shared-resource marker' "$TEST_ROOT/rejected"
+rm "$marker"
+printf '%s\n' 'test: offline Work distinguishes an invalid marker path from opt-out'
+rmdir "$(dirname "$marker")"
+touch "$(dirname "$marker")"
+: > "$STUB_LOG"
+if "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'Work silently ignored an invalid marker path'
+fi
+assert_not_contains 'up --no-start' "$STUB_LOG"
+rm "$(dirname "$marker")"
+: > "$STUB_LOG"
+if STUB_SHARED_MOUNTS=1 "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
+  fail 'Work accepted shared mounts after opt-out'
+fi
+assert_contains 'Unexpected Offline Work mounts' "$TEST_ROOT/rejected"
+assert_not_contains 'podman args=--remote=false start' "$STUB_LOG"
+"$BACKEND" work "$alpha" >/dev/null
+assert_not_contains 'work.shared-resources.yml' "$STUB_LOG"
+assert_contains 'podman args=--remote=false start' "$STUB_LOG"
 
 printf '%s\n' 'test: offline Work preserves command arguments and exit status; no Strict state is created'
 : > "$STUB_LOG"

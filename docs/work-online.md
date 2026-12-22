@@ -30,6 +30,8 @@ sudo install -D -o root -g root -m 0644 work-ipv4.json /etc/pi-sandbox/work-ipv4
 
 The files and their ancestors must be root-owned, non-symlinked and not group/world writable. There is no daemon, sudoers entry or service to enable. Stop sessions before upgrading the launcher or changing networks. To uninstall, end sessions and remove only those two installed files; Pi state is not removed.
 
+[Optional shared Pi resources](../README.md#optional-shared-pi-resources) require upgrading the installed launcher from the reviewed checkout. Replace only the launcher through the trusted staging procedure above; leave the existing site network configuration in place. The normal rootless caller reads the marker, checks all running containers in its local rootless Podman store for writable aliases, and verifies the [effective kernel mount table](../README.md#optional-shared-pi-resources) before requesting the guard's egress lease. The privileged guard does not read the marker, inspect filesystem mounts or mount host files. Without the marker, the launcher still expects only the workspace bind and private Pi volume.
+
 ## Site network boundary
 
 Keep the live site configuration and gateway rules out of Git. Both lists are mandatory, and each entry blocks all ports for an IPv4 address or canonical CIDR. Inventory **all** internal public prefixes, including VLANs, VPNs and other runtimes reachable via the default gateway. Set `internal` to those prefixes and use `[]` only if verified empty. Put known static public addresses or prefixes that translate back inside in `wan_hairpin`.

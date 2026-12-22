@@ -7,5 +7,5 @@ services:
       - NODE_EXTRA_CA_CERTS=/etc/ssl/certs/mitmproxy-ca.pem
     volumes:
       - ${HOME}/.local/share/pi/agent/APPEND_SYSTEM.md:/home/dev/.pi/agent/APPEND_SYSTEM.md:ro
-      - ${HOME}/.local/share/pi/skills:/home/dev/.pi/agent/skills:rw
+      - ${HOME}/.local/share/pi/skills:/home/dev/.pi/agent/skills:ro
       - ${HOME}/.local/share/pi/agent:/home/dev/.pi/agent:rw

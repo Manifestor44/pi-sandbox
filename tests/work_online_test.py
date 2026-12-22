@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('online', ROOT / 'scripts/work-online.py')
 work = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(work)
+fixture = runpy.run_path(str(ROOT / 'tests/work_mount_fixture.py'))
 CONFIG = dict(uplink='eno1', dns='9.9.9.9', internal=['198.18.0.0/16'], wan_hairpin=['203.0.113.50'])
 ROUTES = [dict(dst='default', dev='eno1', gateway='198.51.100.1'),
           dict(dst='198.19.0.0/16', dev='vpn0', table=90)]
@@ -280,10 +282,100 @@ class PastaIdentityTests(unittest.TestCase):
                 self.assertEqual(work.check_pasta('eno1', key, namespace), ('123', '999', exe))
 
 
+class KernelMountTests(unittest.TestCase):
+    def test_reads_effective_mount_identity_from_the_live_kernel(self):
+        target = Path('/dev/shm')
+        host = work.host_mounts()
+        mount = work.covering_mount(target, host)
+        self.assertEqual(mount.target, target)
+        # Execute only the probe in this process's namespace, without Podman.
+        exec_adapter = ['/bin/sh', '-ec', 'shift 4; exec "$@"', 'probe']
+        actual, objects = work.probe_work_mounts(exec_adapter, 'test', [str(target)])
+        mode, device, root, obj = work.mount_identity(target, host, mount.mode)
+        effective = work.covering_mount(target, actual)
+        self.assertEqual((effective.mode, effective.device, str(effective.root), objects), (mode, device, root, [obj]))
+
+    def test_btrfs_mount_device_is_not_the_subvolume_inode_device(self):
+        target = Path('/dev/shm')
+        mounts = work.host_mounts()
+        original = work.covering_mount(target, mounts)
+        # Keep the real fd/mount ID, but model Btrfs's separate superblock and
+        # subvolume device numbers. No Btrfs image or host mount is needed here.
+        superblock = original._replace(filesystem='btrfs', device='0:9999', root=Path('/@home'))
+        index = mounts.index(original)
+        mounts[index] = superblock
+        st = target.stat()
+        identity = work.mount_identity(target, mounts, 'rw')
+        self.assertEqual(identity, ['rw', '0:9999', '/@home', f'{st.st_dev}:{st.st_ino}'])
+        for impostor in (superblock._replace(id=superblock.id + 100000), superblock._replace(filesystem='ext4')):
+            with self.subTest(impostor=impostor), self.assertRaisesRegex(ValueError, 'Unexpected filesystem'):
+                mounts[index] = impostor
+                work.mount_identity(target, mounts, 'rw')
+
+    def test_btrfs_readback_still_requires_the_same_subvolume_inode(self):
+        target = '/home/dev/.agents/skills/karpathy'
+        mounts = work.mountinfo(
+            b'1 0 0:999 / / rw - overlay overlay rw\n'
+            b'2 1 0:36 /@home/dev/skills /home/dev/.agents/skills/karpathy ro - btrfs test rw\n')
+        obj = f'{os.makedev(0, 71)}:256'
+        expected = {target: ['ro', '0:36', '/@home/dev/skills', obj]}
+        with patch.object(work, 'probe_work_mounts', return_value=(mounts, [obj])):
+            work.verify_work_mounts([], 'fixture', expected, online=False)
+        other_subvolume_inode = f'{os.makedev(0, 72)}:256'
+        with patch.object(work, 'probe_work_mounts', return_value=(mounts, [other_subvolume_inode])):
+            with self.assertRaisesRegex(ValueError, 'Unexpected effective Work mount'):
+                work.verify_work_mounts([], 'fixture', expected, online=False)
+
+    def test_btrfs_aliases_use_the_filesystem_root_not_the_mountpoint(self):
+        root = b'1 0 0:999 / / rw - overlay overlay rw\n'
+        mounts = work.mountinfo(root + b'2 1 0:36 /@home /home rw - btrfs test rw\n')
+        protected = [work.locate(Path('/home/dev/skills'), mounts)]
+        snapshot = b'2 1 0:36 /@snapshot/dev/skills /snapshot rw - btrfs test rw\n'
+        alias = b'3 1 0:36 /@home/dev/skills /elsewhere rw - btrfs test rw\n'
+        separate = work.mountinfo(root + snapshot)
+        aliased = work.mountinfo(root + snapshot + alias)
+        work.no_writable_aliases(separate, protected)
+        work.check_workspace_aliases(Path('/snapshot'), separate, protected)
+        with self.assertRaisesRegex(ValueError, 'Writable alias.*elsewhere'):
+            work.no_writable_aliases(aliased, protected)
+        with self.assertRaisesRegex(ValueError, 'Workspace overlaps'):
+            work.check_workspace_aliases(Path('/elsewhere'), aliased, protected)
+
+
 class StartupTests(unittest.TestCase):
-    def launch(self, handshake='installed\nverified\n', inodes=('1', '1', '1', '1')):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.project = self.home / 'work project'
+        self.project.mkdir()
+        self.volume_path = self.home / 'volume'
+        self.volume_path.mkdir()
+        environment = patch.dict(os.environ, HOME=temp.name)
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.marker = self.home / '.config/pi-sandbox/work-shared-resources'
+        self.base = self.home / '.local/share/pi'
+        self.shared = [(self.base / 'skills/karpathy-skills/skills', '/home/dev/.agents/skills/karpathy'),
+                       (self.base / 'skills/mattpocock-skills/skills', '/home/dev/.agents/skills/mattpocock'),
+                       (self.base / 'agent/APPEND_SYSTEM.md', '/home/dev/.pi/agent/APPEND_SYSTEM.md')]
+
+    def enable_shared_resources(self):
+        self.marker.parent.mkdir(parents=True)
+        self.marker.touch()
+        for path, _ in self.shared[:2]:
+            (path / 'example').mkdir(parents=True)
+            (path / 'example/SKILL.md').touch()
+        self.shared[2][0].parent.mkdir(parents=True)
+        self.shared[2][0].touch()
+
+    def launch(self, handshake='installed\nverified\n', inodes=('1', '1', '1', '1'),
+               inspect_shared=(), extra_mounts=(), nested_mount=None, mount_drift=(),
+               effective_drift=None, running_mounts=(), workspace_alias=False, host_variant=False):
         cid = 'a' * 64
-        volume = 'pi-work-' + hashlib.sha256(b'/project').hexdigest()[:24] + '-pi-state'
+        running = {f'{i + 11:064x}': (str(12345 + i), raw) for i, raw in enumerate(running_mounts)}
+        self.checked_running = []
+        volume = 'pi-work-' + hashlib.sha256(os.fsencode(self.project)).hexdigest()[:24] + '-pi-state'
         states = iter(('initialized', 'initialized', 'running', 'running'))
         inodes = iter(inodes)
         self.steps = []
@@ -291,6 +383,12 @@ class StartupTests(unittest.TestCase):
         def podman(program, action, *args):
             self.assertEqual(program, 'podman')
             self.steps.append(action)
+            if action == 'ps':
+                self.assertEqual(args, ('--no-trunc', '--filter', 'status=running', '--format', '{{.ID}}'))
+                return '\n'.join(running)
+            if action == 'volume':
+                self.assertEqual(args[-1], volume)
+                return str(self.volume_path)
             if action == 'create':
                 self.assertIn('--cap-drop=ALL', args)
                 self.assertIn('--security-opt=no-new-privileges', args)
@@ -298,25 +396,72 @@ class StartupTests(unittest.TestCase):
                 self.assertIn('--http-proxy=false', args)
                 self.assertIn('pasta:--ipv4-only,-i,eno1,-t,none,-u,none,-T,none,-U,none', args)
                 self.assertIn(volume + ':/home/dev/.pi', args)
+                self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == '--mount'],
+                                 [f'type=bind,src={self.project},dst=/workspace,bind-nonrecursive'] + [
+                    f'type=bind,src={source},dst={dest},ro,bind-nonrecursive'
+                    for source, dest in (self.shared if self.marker.is_file() else [])])
                 return cid
             if action == 'container':
-                return json.dumps([dict(State=dict(Status=next(states), Pid=123),
+                if args[-1] in running:
+                    self.assertEqual(args[1:3], ('--format', '{{.State.Status}} {{.State.Pid}}'))
+                    return 'running ' + running[args[-1]][0]
+                state = next(states)
+                return json.dumps([dict(State=dict(Status=state, Pid=123),
                     NetworkSettings=dict(SandboxKey='/run/test'), Mounts=[
-                        dict(Type='bind', Source='/project', Destination='/workspace'),
-                        dict(Type='volume', Name=volume, Destination='/home/dev/.pi')])])
+                        dict(Type='bind', Source=str(self.project), Destination='/workspace', RW=True),
+                        dict(Type='volume', Name=volume, Destination='/home/dev/.pi', RW=True),
+                        *(mount_drift if state == 'running' and mount_drift else inspect_shared), *extra_mounts])])
             if action == 'unshare':
                 return next(inodes)
             if action == 'exec':
                 self.assertIn('NoNewPrivs', args[3])
 
+        mounts = [(self.project, '/workspace', 'rw')]
+        mounts += [(source, target, 'ro') for source, target in self.shared if source.exists() and self.marker.is_file()]
+        mounts.append((self.volume_path, '/home/dev/.pi', 'rw'))
+        extra = {'workspace-extra': '/workspace/extra', 'unlisted': '/other',
+                 'cpu-lookalike': '/sys/devices/system/cpu/cpu0/thermal_throttle/extra',
+                 'offline-only': '/etc/hosts'}.get(effective_drift)
+        effective = fixture['probe'](mounts, online=True, variant=host_variant, wrong_mode=effective_drift == 'rw',
+                                     wrong_identity=effective_drift == 'inode', nested=effective_drift == 'nested',
+                                     extra=extra, system_drift=effective_drift)
+
+        def kernel_probe(args, **kwargs):
+            self.steps.append('kernel probe')
+            self.assertEqual(args[4], cid)
+            self.assertEqual(args[-len(mounts):], [target for _, target, _ in mounts])
+            return effective
+
+        read_bytes = Path.read_bytes
+        proc_tables = {Path('/proc') / pid / 'mountinfo': (cid, raw) for cid, (pid, raw) in running.items()}
+
+        def read_proc(path):
+            if path not in proc_tables:
+                return read_bytes(path)
+            other, raw = proc_tables[path]
+            self.checked_running.append(other)
+            if raw is None:
+                raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+            return raw
+
+        kernel_mounts = work.host_mounts()
+        if nested_mount:
+            kernel_mounts.append(work.Mount('0:123', Path('/'), nested_mount, 'rw', 100000,
+                                            work.covering_mount(nested_mount, kernel_mounts).id, 'tmpfs'))
+        if workspace_alias:
+            device, root = work.locate(self.shared[0][0], kernel_mounts)
+            kernel_mounts.append(work.Mount(device, root, self.project, 'rw', 100001,
+                                            work.covering_mount(self.project, kernel_mounts).id, 'ext4'))
         with patch.object(work, 'site_config', return_value=CONFIG), patch.object(work, 'run', side_effect=podman), \
-             patch.object(work.sp, 'Popen') as popen:
+             patch.object(work, 'host_mounts', return_value=kernel_mounts), \
+             patch.object(work, 'process_start', return_value='123'), patch.object(Path, 'read_bytes', read_proc), \
+             patch.object(work.sp, 'check_output', side_effect=kernel_probe), patch.object(work.sp, 'Popen') as popen:
             watcher = popen.return_value.__enter__.return_value
             watcher.stdout = io.StringIO(handshake)
             watcher.poll.return_value = None
             popen.return_value.wait.return_value = 0
             try:
-                return work.session(['podman'], Path('/tmp/test'), Path('/project'), ['zsh'])
+                return work.session(['podman'], Path('/tmp/test'), self.project, ['zsh'])
             finally:
                 self.commands = [c.args[0] for c in popen.call_args_list]
 
@@ -328,6 +473,139 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(client[-1], 'zsh')
         self.assertLess(self.steps.index('init'), self.steps.index('start'))
         self.assertLess(self.steps.index('start'), self.steps.index('exec'))
+
+    def test_opt_in_mounts_only_content_and_baseline_then_can_opt_out(self):
+        self.enable_shared_resources()
+        mounts = [dict(Type='bind', Source=str(source), Destination=target, RW=False)
+                  for source, target in self.shared]
+        self.assertEqual(self.launch(inspect_shared=list(reversed(mounts))), 0)
+        self.marker.unlink()
+        self.assertEqual(self.launch(), 0)
+        with self.assertRaisesRegex(ValueError, 'Workspace overlaps'):
+            self.launch(workspace_alias=True)
+        self.assertNotIn('create', self.steps)
+
+    def test_enabled_mounts_must_match_source_destination_type_and_mode(self):
+        self.enable_shared_resources()
+        mounts = [dict(Type='bind', Source=str(source), Destination=target, RW=False)
+                  for source, target in self.shared]
+        for rejected in (mounts[:2], mounts + mounts[:1], *(
+                [mounts[0] | delta, *mounts[1:]] for delta in (
+                    dict(RW=True), dict(Source=str(self.base)), dict(Type='volume'),
+                    dict(Destination='/unexpected')))):
+            with self.subTest(rejected=rejected), self.assertRaisesRegex(ValueError, 'Unexpected mounts'):
+                self.launch(inspect_shared=rejected)
+            self.assertNotIn('start', self.steps)
+        with self.assertRaisesRegex(ValueError, 'Unexpected mounts'):
+            self.launch(inspect_shared=mounts, mount_drift=[mounts[0] | dict(RW=True), *mounts[1:]])
+        self.assertEqual(len(self.commands), 1)  # guard, never the requested command
+
+    def test_accepts_host_system_mounts_with_different_cpu_counts_and_storage(self):
+        self.assertEqual(self.launch(host_variant=True), 0)
+
+    def test_opt_out_rejects_an_unrequested_mount(self):
+        extra = dict(Type='bind', Source='/unexpected', Destination='/unexpected', RW=False)
+        with self.assertRaisesRegex(ValueError, 'Unexpected mounts'):
+            self.launch(extra_mounts=[extra])
+        self.assertNotIn('start', self.steps)
+
+    def test_opt_in_rejects_invalid_source_before_creating_container(self):
+        self.enable_shared_resources()
+        skill = self.shared[0][0]
+        with self.assertRaisesRegex(ValueError, 'Nested mount'):
+            self.launch(nested_mount=skill / 'nested mount')
+        with self.assertRaisesRegex(ValueError, 'Workspace overlaps'):
+            self.launch(workspace_alias=True)
+        self.assertNotIn('create', self.steps)
+        for name in ('.git', 'link', 'fifo', 'hardlink'):
+            path = skill / name
+            if name == 'link':
+                path.symlink_to(self.base)
+            elif name == 'fifo':
+                os.mkfifo(path)
+            elif name == 'hardlink':
+                path.hardlink_to(skill / 'example/SKILL.md')
+            else:
+                path.touch()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'Invalid shared skill entry'):
+                self.launch()
+            path.unlink()
+        self.shared[2][0].unlink()
+        with self.assertRaisesRegex(ValueError, 'APPEND_SYSTEM.md'):
+            self.launch()
+        self.assertNotIn('create', self.steps)
+
+    def test_rejects_a_symlink_marker_instead_of_falling_back(self):
+        self.marker.parent.mkdir(parents=True)
+        self.marker.symlink_to(self.home / 'absent')
+        with self.assertRaisesRegex(ValueError, 'Invalid Work shared-resource marker'):
+            self.launch()
+        self.assertNotIn('create', self.steps)
+
+    def test_marker_access_errors_do_not_become_opt_out(self):
+        self.enable_shared_resources()
+        original = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == self.marker:
+                raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'lstat', lstat), self.assertRaises(PermissionError):
+            self.launch()
+        self.assertNotIn('create', self.steps)
+
+    def test_effective_mount_drift_never_runs_the_user_command(self):
+        self.enable_shared_resources()
+        mounts = [dict(Type='bind', Source=str(source), Destination=target, RW=False)
+                  for source, target in self.shared]
+        for drift in ('rw', 'inode', 'nested', 'workspace-extra', 'unlisted', 'cpu-lookalike',
+                      'offline-only', 'mode', 'type', 'stacked'):
+            with self.subTest(drift=drift), self.assertRaisesRegex(ValueError, 'Unexpected.*Work mount'):
+                self.launch(inspect_shared=mounts, effective_drift=drift)
+            self.assertEqual(len(self.commands), 1)
+
+    def test_strict_writable_aliases_are_rejected_but_a_shadowed_prompt_is_safe(self):
+        self.enable_shared_resources()
+        prompt = self.shared[2][0]
+        strict = [fixture['ROOT'], fixture['row'](2, prompt.parent, '/home/dev/.pi/agent', 'rw'),
+                  fixture['row'](3, prompt, '/home/dev/.pi/agent/APPEND_SYSTEM.md', 'ro', parent=2)]
+        mounts = [dict(Type='bind', Source=str(source), Destination=target, RW=False)
+                  for source, target in self.shared]
+        def snapshot(rows):
+            return ('\n'.join(rows) + '\n').encode()
+        self.assertEqual(self.launch(inspect_shared=mounts, running_mounts=[snapshot(strict)]), 0)
+        aliases = (
+            strict + [fixture['row'](4, prompt, '/workspace/alias', 'rw')],
+            strict + [fixture['row'](4, self.shared[0][0].parent, '/workspace/alias', 'rw')],
+            # This apparent read-only shadow is hidden by the agent parent bind.
+            [*strict[:2], fixture['row'](3, prompt, '/home/dev/.pi/agent/APPEND_SYSTEM.md', 'ro')],
+        )
+        for rows in aliases:
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, 'Writable alias'):
+                self.launch(running_mounts=[snapshot(rows)])
+            self.assertNotIn('create', self.steps)
+
+    def test_checks_every_running_container_without_project_labels(self):
+        self.enable_shared_resources()
+        safe = fixture['ROOT'] + '\n'
+        alias = fixture['row'](2, self.shared[0][0], '/unrelated', 'rw')
+        with self.assertRaisesRegex(ValueError, 'Writable alias'):
+            self.launch(running_mounts=[safe.encode(), (safe + alias + '\n').encode()])
+        self.assertEqual(len(self.checked_running), 2)
+        self.assertNotIn('create', self.steps)
+        with self.assertRaises(PermissionError):
+            self.launch(running_mounts=[safe.encode(), None])
+        self.assertNotIn('create', self.steps)
+
+    def test_work_state_prompt_destination_must_not_be_symlinked(self):
+        self.enable_shared_resources()
+        (self.volume_path / 'agent').symlink_to(self.project)
+        mounts = [dict(Type='bind', Source=str(source), Destination=target, RW=False)
+                  for source, target in self.shared]
+        with self.assertRaisesRegex(ValueError, 'Invalid Work state mount target'):
+            self.launch(inspect_shared=mounts)
+        self.assertNotIn('init', self.steps)
 
     def test_no_session_on_missing_guard_or_recreated_namespace(self):
         with self.assertRaisesRegex(ValueError, 'installation failed'):

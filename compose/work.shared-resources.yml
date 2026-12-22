@@ -1,0 +1,22 @@
+# Opt-in layer for compose/work.yml only. Never include in Strict Mode.
+services:
+  agent:
+    volumes:
+      - type: bind
+        source: ${WORK_SHARED_PI_ROOT:?Set WORK_SHARED_PI_ROOT}/skills/karpathy-skills/skills
+        target: /home/dev/.agents/skills/karpathy
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${WORK_SHARED_PI_ROOT:?Set WORK_SHARED_PI_ROOT}/skills/mattpocock-skills/skills
+        target: /home/dev/.agents/skills/mattpocock
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${WORK_SHARED_PI_ROOT:?Set WORK_SHARED_PI_ROOT}/agent/APPEND_SYSTEM.md
+        target: /home/dev/.pi/agent/APPEND_SYSTEM.md
+        read_only: true
+        bind:
+          create_host_path: false

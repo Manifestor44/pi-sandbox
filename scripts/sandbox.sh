@@ -191,10 +191,17 @@ active_workspace() {
   validate_workspace "$active"
 }
 
+check_strict_workspace() {
+  python3 -IB "$SCRIPT_DIR/work-online.py" --strict-workspace "$1"
+}
+
 compose() {
   local workspace=$1
   shift
   require_command "$PODMAN_COMPOSE" || return $?
+  if [[ ${1:-} == up ]]; then
+    check_strict_workspace "$workspace" || return $?
+  fi
   (
     cd "$SANDBOX_ROOT" || exit 1
     env SANDBOX_ROOT="$SANDBOX_ROOT" WORKSPACE_ROOT="$workspace" \
@@ -324,6 +331,7 @@ workspace_use() {
     return 0
   fi
 
+  check_strict_workspace "$target" || return $?
   if [[ -z $previous ]]; then
     printf 'Activating workspace for existing runtime: %s\n' "$target"
     compose "$target" down || return 1
@@ -401,8 +409,21 @@ work_online() {
   exec "$launcher" "$@"
 }
 
+work_mount_row() {
+  # Match Podman's Go template below; hex fields keep path delimiters unambiguous.
+  local field
+  for field in "$1" "$2"; do
+    printf '%s' "$field" | od -An -v -tx1 | tr -d ' \n'
+    printf ' '
+  done
+  printf '%s ' "$3"
+  printf '%s' "$4" | od -An -v -tx1 | tr -d ' \n'
+  printf '\n'
+}
+
 work_offline() (
   local workspace=$1 digest containers cid network podman_bin
+  local base karpathy matt append actual expected mount_format plan state_plan verifier="$SCRIPT_DIR/work-online.py"
   shift
   [[ $# -gt 0 ]] || set -- zsh
   if ! podman_bin=$(type -P -- "$PODMAN"); then
@@ -427,6 +448,21 @@ work_offline() (
   local -a work_compose=("$PODMAN_COMPOSE" --env-file /dev/null --podman-path "$podman"
     --podman-run-args=--http-proxy=false
     -p "pi-work-$WORKSPACE_ID" -f "$SANDBOX_ROOT/compose/work.yml")
+  expected=$(work_mount_row bind /workspace true "$workspace"
+             work_mount_row volume /home/dev/.pi true "pi-work-$WORKSPACE_ID-pi-state")
+  plan=$(python3 -IB "$verifier" --offline-plan "$workspace" "$podman") || return $?
+  base=${plan%%$'\n'*}
+  plan=${plan#*$'\n'}
+  if [[ -n $base ]]; then
+    karpathy="$base/skills/karpathy-skills/skills"
+    matt="$base/skills/mattpocock-skills/skills"
+    append="$base/agent/APPEND_SYSTEM.md"
+    export WORK_SHARED_PI_ROOT="$base"
+    work_compose+=(-f "$SANDBOX_ROOT/compose/work.shared-resources.yml")
+    expected+=$'\n'$(work_mount_row bind /home/dev/.agents/skills/karpathy false "$karpathy"
+                     work_mount_row bind /home/dev/.agents/skills/mattpocock false "$matt"
+                     work_mount_row bind /home/dev/.pi/agent/APPEND_SYSTEM.md false "$append")
+  fi
   containers=$("${work_compose[@]}" ps -q) || return $?
   if [[ -n $containers ]]; then
     error 'An offline Work container already exists for this workspace. End that session or clean up the abandoned container first.'
@@ -449,7 +485,19 @@ work_offline() (
     error 'Offline network isolation was not applied. Use a podman-compose version that supports network_mode: none.'
     return 1
   fi
+  mount_format='{{range .Mounts}}{{printf "%x %x %t " .Type .Destination .RW}}{{if eq .Type "volume"}}{{printf "%x\n" .Name}}{{else}}{{printf "%x\n" .Source}}{{end}}{{end}}'
+  actual=$("$podman" inspect --format "$mount_format" "$cid") || return $?
+  actual=$(LC_ALL=C sort <<< "$actual") && expected=$(LC_ALL=C sort <<< "$expected") || {
+    error 'Cannot sort Offline Work mounts; refusing to start.'
+    return 1
+  }
+  if [[ $actual != "$expected" ]]; then
+    error 'Unexpected Offline Work mounts; refusing to start.'
+    return 1
+  fi
+  state_plan=$(python3 -IB "$verifier" --offline-state "$podman" "pi-work-$WORKSPACE_ID-pi-state" "$plan") || return $?
   "$podman" start "$cid" >/dev/null || return $?
+  python3 -IB "$verifier" --offline-verify "$podman" "$cid" "$plan" "$state_plan" || return $?
   [[ ! -t 0 || ! -t 1 ]] || tty=(-t)
   "$podman" exec -i "${tty[@]}" "$cid" "$@"
 )
@@ -559,7 +607,7 @@ run_build() {
   if [[ $action != build ]]; then
     local workspace
     workspace=$(active_workspace) || return 1
-    compose "$workspace" down && compose "$workspace" up -d
+    check_strict_workspace "$workspace" && compose "$workspace" down && compose "$workspace" up -d
   fi
 }
 
@@ -625,7 +673,7 @@ main() {
       ;;
     restart)
       workspace=$(active_workspace) || return 1
-      compose "$workspace" down && compose "$workspace" up -d
+      check_strict_workspace "$workspace" && compose "$workspace" down && compose "$workspace" up -d
       ;;
     recreate)
       workspace=$(active_workspace) || return 1

@@ -10,9 +10,11 @@ import re
 import select
 import signal
 import socket
+import stat
 import subprocess as sp
 import sys
 import tempfile
+from typing import NamedTuple
 
 
 PROGRAM = Path('/usr/local/libexec/pi-work-online')
@@ -309,19 +311,312 @@ def workspace_path(arg):
     return root
 
 
+STATE_TARGET = '/home/dev/.pi'
+PROMPT_TARGET = STATE_TARGET + '/agent/APPEND_SYSTEM.md'
+
+
+class Mount(NamedTuple):
+    device: str
+    root: Path
+    target: Path
+    mode: str
+    id: int
+    parent: int
+    filesystem: str
+
+
+def mountinfo(data):
+    def path(field):
+        return Path(os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), field)))
+
+    mounts = []
+    for line in data.split(b'\n'):
+        if not line:
+            continue
+        fields, separator, fs_fields = line.partition(b' - ')
+        parts, fs = fields.split(), fs_fields.split()
+        require(separator and len(parts) >= 6 and len(fs) >= 3, 'Invalid kernel mount info')
+        modes = {b'ro', b'rw'} & set(parts[5].split(b','))
+        require(len(modes) == 1, 'Invalid kernel mount permissions')
+        mounts.append(Mount(parts[2].decode(), path(parts[3]), path(parts[4]), modes.pop().decode(),
+                            int(parts[0]), int(parts[1]), fs[0].decode()))
+    require(any(m.target == Path('/') for m in mounts), 'Missing root mount')
+    return mounts
+
+
+def host_mounts():
+    return mountinfo(Path('/proc/self/mountinfo').read_bytes())
+
+
+def covering_mount(path, mounts):
+    covering = [m for m in mounts if path.is_relative_to(m.target)]
+    require(len({m.target for m in covering}) == len(covering), f'Ambiguous stacked mounts at {path}')
+    current, = [m for m in covering if m.target == Path('/')]
+    # A mount under an overmounted directory may remain listed in mountinfo
+    # but is not reachable through the visible parent mount.
+    for child in sorted(covering, key=lambda m: len(m.target.parts)):
+        if child.parent == current.id and child.target != current.target:
+            current = child
+    return current
+
+
+def backing_path(path, mount):
+    return mount.root / path.relative_to(mount.target)
+
+
+def locate(path, mounts):
+    # Compare aliases in the filesystem's mountinfo coordinates, not by the
+    # inode's st_dev (which identifies a subvolume on Btrfs).
+    mount = covering_mount(path, mounts)
+    return mount.device, backing_path(path, mount)
+
+
+def overlap_path(root, protected):
+    if protected.is_relative_to(root):
+        return protected.relative_to(root)
+    if root.is_relative_to(protected):
+        return Path('.')
+    return None
+
+
+def no_writable_aliases(mounts, protected):
+    for mount in mounts:
+        if mount.mode != 'rw':
+            continue
+        for device, source in protected:
+            relative = overlap_path(mount.root, source) if mount.device == device else None
+            if relative is not None:
+                target = mount.target / relative
+                # The writable Strict agent directory is safe only where the
+                # file is actually shadowed by its separate read-only mount.
+                if covering_mount(target, mounts) == mount:
+                    raise ValueError(f'Writable alias of a shared Work resource: {target}')
+
+
+def check_workspace_aliases(workspace, mounts, protected):
+    parent = covering_mount(workspace, mounts)
+    reachable = [(parent.device, backing_path(workspace, parent))]
+    reachable += [(m.device, m.root) for m in mounts if workspace in m.target.parents]
+    require(not any(dev == source_dev and overlap_path(root, source) is not None
+                    for dev, root in reachable for source_dev, source in protected),
+            'Workspace overlaps shared-resource host path (including bind aliases)')
+
+
+def resource_paths(base):
+    return [(base / 'skills/karpathy-skills/skills', '/home/dev/.agents/skills/karpathy'),
+            (base / 'skills/mattpocock-skills/skills', '/home/dev/.agents/skills/mattpocock'),
+            (base / 'agent/APPEND_SYSTEM.md', PROMPT_TARGET)]
+
+
+def check_unshared_workspace(workspace, mounts, home):
+    # An unshared session must not gain a writable path to resources still in
+    # use by a previous opt-in session after the marker has been removed.
+    paths = [p for p, _ in resource_paths(home / '.local/share/pi')]
+    paths.append(home / '.config/pi-sandbox')
+    check_workspace_aliases(workspace, mounts, [locate(p.resolve(strict=True), mounts) for p in paths if p.exists()])
+
+
+def shared_marker(home):
+    directory = home / '.config/pi-sandbox'
+    marker = directory / 'work-shared-resources'
+    for path in (directory.parent, directory, marker):
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            return None
+        require((stat.S_ISREG if path == marker else stat.S_ISDIR)(mode),
+                f'Invalid Work shared-resource marker path: {path}')
+    return marker
+
+
+def shared_work_resources(root, mounts):
+    home = Path.home().resolve(strict=True)
+    marker = shared_marker(home)
+    if marker is None:
+        check_unshared_workspace(root, mounts, home)
+        return None, []
+    base = home / '.local/share/pi'
+    for path in (base, marker.parent):
+        require(overlap_path(root, path) is None, f'Work workspace overlaps shared-resource host path: {path}')
+
+    resources = resource_paths(base)
+    for source, target in resources:
+        require(not any(ch in str(source) for ch in ',:"\n\r') and os.access(source, os.R_OK)
+                and source.resolve(strict=True) == source, f'Missing, unreadable or symlinked Work resource: {source}')
+        nested = next((m.target for m in mounts if source in m.target.parents), None)
+        require(nested is None, f'Nested mount in Work resource: {nested}')
+        if target == PROMPT_TARGET:
+            st = source.lstat()
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, f'Invalid shared prompt file: {source}')
+            continue
+        require(source.is_dir(), f'Expected a skill directory: {source}')
+        pending, has_skill = [source], False
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    require(entry.name != '.git', f'Invalid shared skill entry: {entry.path}')
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    else:
+                        st = entry.stat(follow_symlinks=False)
+                        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                                f'Invalid shared skill entry: {entry.path}')
+                        has_skill |= entry.name == 'SKILL.md' and os.access(entry.path, os.R_OK)
+        require(has_skill, f'No readable SKILL.md in Work resource: {source}')
+    check_workspace_aliases(root, mounts, [locate(p, mounts) for p in (base, marker.parent, *(s for s, _ in resources))])
+    return base, resources
+
+
+def running_container_mounts(podman, cid):
+    inspect = (*podman, 'container', 'inspect', '--format', '{{.State.Status}} {{.State.Pid}}', cid)
+    state = run(*inspect)
+    match = re.fullmatch(r'running ([1-9][0-9]*)', state)
+    require(match and int(match[1]) > 1, f'Cannot verify running container: {cid}')
+    proc = Path('/proc') / match[1]
+    started = process_start(proc)
+    # Do not trust an executable in another container to report its mounts.
+    mounts = mountinfo((proc / 'mountinfo').read_bytes())
+    require(run(*inspect) == state and process_start(proc) == started, f'Container changed during mount check: {cid}')
+    return mounts
+
+
+def check_running_containers(podman, protected):
+    ids = run(*podman, 'ps', '--no-trunc', '--filter', 'status=running', '--format', '{{.ID}}')
+    for cid in ids.splitlines():
+        require(re.fullmatch('[0-9a-f]{64}', cid), 'Invalid running container ID')
+        no_writable_aliases(running_container_mounts(podman, cid), protected)
+
+
+def mount_identity(path, mounts, mode):
+    mount = covering_mount(path, mounts)
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        require(not stat.S_ISLNK(st.st_mode), f'Unexpected symlink at {path}')
+        if mount.filesystem == 'btrfs':
+            # mountinfo reports the superblock device, while Btrfs getattr
+            # reports the inode's subvolume device. Match the opened object to
+            # the mount by kernel ID and retain both identities for readback.
+            info = Path(f'/proc/self/fdinfo/{fd}').read_bytes()
+            match = re.search(rb'^mnt_id:[ \t]+([0-9]+)$', info, re.MULTILINE)
+            matches = match is not None and int(match[1]) == mount.id
+        else:
+            matches = mount.device == f'{os.major(st.st_dev)}:{os.minor(st.st_dev)}'
+        require(matches, f'Unexpected filesystem at {path}')
+        return [mode, mount.device, str(backing_path(path, mount)), f'{st.st_dev}:{st.st_ino}']
+    finally:
+        os.close(fd)
+
+
+def work_mount_plan(podman, workspace):
+    mounts = host_mounts()
+    base, shared = shared_work_resources(workspace, mounts)
+    plan = {'/workspace': mount_identity(workspace, mounts, 'rw')}
+    for source, target in shared:
+        plan[target] = mount_identity(source, mounts, 'ro')
+    if shared:
+        protected = [(device, Path(path)) for mode, device, path, _ in plan.values() if mode == 'ro']
+        protected.append(locate(Path.home().resolve(strict=True) / '.config/pi-sandbox', mounts))
+        check_running_containers(podman, protected)
+    return base, shared, plan
+
+
+def state_mount(podman, volume, shared):
+    path = Path(run(*podman, 'volume', 'inspect', '--format', '{{.Mountpoint}}', volume))
+    require(path.is_absolute() and path.resolve(strict=True) == path, 'Invalid Work state volume mountpoint')
+    if shared:
+        for relative, kind in (('agent', stat.S_ISDIR), ('agent/APPEND_SYSTEM.md', stat.S_ISREG)):
+            try:
+                mode = (path / relative).lstat().st_mode
+            except FileNotFoundError:
+                break
+            require(kind(mode), f'Invalid Work state mount target: {relative}')
+    return mount_identity(path, host_mounts(), 'rw')
+
+
+# Exact runtime targets observed on the host. Kernel-managed mounts have
+# fixed filesystem types; the image root and Podman-owned file binds inherit
+# their backing filesystem from storage and may use different host drivers.
+WORK_SYSTEM_MOUNTS = {
+    '/dev': ('tmpfs', 'rw'), '/dev/shm': ('tmpfs', 'rw'),
+    '/dev/pts': ('devpts', 'rw'), '/dev/mqueue': ('mqueue', 'rw'),
+    '/proc': ('proc', 'rw'), '/sys': ('sysfs', 'ro'), '/sys/fs/cgroup': ('cgroup2', 'ro'),
+    **{p: ('proc', 'ro') for p in ('/proc/asound', '/proc/bus', '/proc/fs', '/proc/irq',
+                                  '/proc/sys', '/proc/sysrq-trigger')},
+    **{p: ('tmpfs', 'ro') for p in ('/proc/acpi', '/proc/scsi', '/sys/firmware', '/sys/devices/virtual/powercap')},
+}
+WORK_DEVICE_TARGETS = {'/dev/null', '/dev/zero', '/dev/full', '/dev/tty', '/dev/random', '/dev/urandom'}
+WORK_MASKED_DEVICE_TARGETS = {'/proc/kcore', '/proc/keys', '/proc/timer_list', '/proc/interrupts'}
+
+
+def is_work_system_mount(mount, online):
+    target = str(mount.target)
+    if target == '/':
+        return mount.mode == 'rw'
+    if target == '/run/podman-init':
+        return mount.mode == 'ro' and mount.root != Path('/')
+    if target in ('/run/.containerenv', '/etc/hostname', '/etc/resolv.conf' if online else '/etc/hosts'):
+        return mount.mode == 'rw' and mount.root != Path('/')
+    if target in WORK_DEVICE_TARGETS or target in WORK_MASKED_DEVICE_TARGETS:
+        return (mount.filesystem in ('devtmpfs', 'tmpfs')
+                and mount.mode == ('rw' if target in WORK_DEVICE_TARGETS else 'ro'))
+    if re.fullmatch(r'/sys/devices/system/cpu/cpu[0-9]+/thermal_throttle', target):
+        return (mount.filesystem, mount.mode) == ('tmpfs', 'ro')
+    return WORK_SYSTEM_MOUNTS.get(target) == (mount.filesystem, mount.mode)
+
+
+def probe_work_mounts(podman, cid, targets):
+    raw = sp.check_output([*podman, 'exec', '--workdir', '/', cid, '/bin/sh', '-ec', '''
+        /bin/cat /proc/self/mountinfo
+        printf '\\n'
+        for path do
+            test "$(/usr/bin/realpath -e -- "$path")" = "$path"
+            /usr/bin/stat -Lc '%d:%i' -- "$path"
+        done
+    ''', 'sh', *targets], timeout=30)
+    table, sep, objects = raw.partition(b'\n\n')
+    identities = objects.decode('ascii').splitlines()
+    require(sep and len(identities) == len(targets), 'Missing effective Work mount identities')
+    return mountinfo(table), identities
+
+
+def verify_work_mounts(podman, cid, expected, *, online):
+    mounts, identities = probe_work_mounts(podman, cid, expected)
+    by_target = {}
+    for mount in mounts:
+        target = str(mount.target)
+        require(target not in by_target, f'Unexpected stacked Work mounts: {target}')
+        require(target in expected or is_work_system_mount(mount, online),
+                f'Unexpected effective Work mount: {target} ({mount.filesystem}, {mount.mode})')
+        by_target[target] = mount
+    for (target, (mode, device, root, obj)), actual_obj in zip(expected.items(), identities):
+        mount = by_target.get(target)
+        require(mount is not None and covering_mount(Path(target), mounts) == mount
+                and (mount.device, mount.root, mount.mode, actual_obj) == (device, Path(root), mode, obj),
+                f'Unexpected effective Work mount: {target}')
+    no_writable_aliases(mounts, [(device, Path(root)) for mode, device, root, _ in expected.values() if mode == 'ro'])
+
+
 def session(podman, tmp, root, command):
+    _, shared, mount_plan = work_mount_plan(podman, root)
     config = site_config()
     workspace_id = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
     volume = f'pi-work-{workspace_id}-pi-state'
     net = 'pasta:' + ','.join(pasta_options(config['uplink']))
+    shared_args = [arg for source, target in shared for arg in (
+        '--mount', f'type=bind,src={source},dst={target},ro,bind-nonrecursive')]
+    expected_mounts = {'/workspace': ('bind', str(root), True), '/home/dev/.pi': ('volume', volume, True)}
+    expected_mounts.update({target: ('bind', str(source), False) for source, target in shared})
     cid = run(*podman, 'create', '--name', tmp.name, '--cidfile', str(tmp / 'cid'),
               '--pull=never', '--restart=no', '--network', net,
               '--dns', config['dns'], '--dns-search=.', '--no-hosts', '--http-proxy=false', '--init',
               '--no-healthcheck', '--image-volume=ignore', '--user', 'dev', '--userns=keep-id:uid=1000,gid=1000',
               '--cap-drop=ALL', '--security-opt=no-new-privileges', '--workdir', '/workspace',
               '--mount', f'type=bind,src={root},dst=/workspace,bind-nonrecursive',
-              '--volume', f'{volume}:/home/dev/.pi', '--entrypoint', '/bin/sleep', 'pi-agent:local', 'infinity')
+              '--volume', f'{volume}:/home/dev/.pi', *shared_args,
+              '--entrypoint', '/bin/sleep', 'pi-agent:local', 'infinity')
     require(re.fullmatch('[0-9a-f]{64}', cid), 'Invalid container ID')
+    mount_plan[STATE_TARGET] = state_mount(podman, volume, shared)
     run(*podman, 'init', cid)
 
     def identity(status):
@@ -329,9 +624,9 @@ def session(podman, tmp, root, command):
         state = info['State']
         require(state['Status'] == status and state['Pid'] > 1, 'Unexpected container state')
         mounts = info['Mounts']
-        require(len(mounts) == 2 and any(m['Type'] == 'bind' and m['Source'] == str(root) and
-                m['Destination'] == '/workspace' for m in mounts) and any(m['Type'] == 'volume' and
-                m['Name'] == volume and m['Destination'] == '/home/dev/.pi' for m in mounts), 'Unexpected mounts')
+        require(len(mounts) == len(expected_mounts) and all(isinstance(m.get('RW'), bool) for m in mounts)
+                and {m['Destination']: (m['Type'], m.get('Name' if m['Type'] == 'volume' else 'Source'), m['RW'])
+                     for m in mounts} == expected_mounts, 'Unexpected mounts')
         key = info['NetworkSettings']['SandboxKey']
         require(key.startswith('/'), 'No sandbox key')
         return str(state['Pid']), run(*podman, 'unshare', 'stat', '-Lc', '%i', '--', key), key
@@ -343,6 +638,7 @@ def session(podman, tmp, root, command):
         require(identity('initialized') == initial, 'Namespace changed before start')
         run(*podman, 'start', cid)
         require(identity('running') == initial, 'Namespace changed on start')
+        verify_work_mounts(podman, cid, mount_plan, online=True)
         run(*podman, 'exec', cid, 'sh', '-ec', '''
             test "$(id -u):$(id -g)" = 1000:1000
             test "$(readlink /proc/1/exe)" = /run/podman-init
@@ -375,7 +671,30 @@ def session(podman, tmp, root, command):
                 client.terminate()
 
 
+def checkout_check(args):
+    # Used only by the checkout's Offline/Strict wrapper, never by the installed
+    # launcher or privileged guard. No container lifecycle operations here.
+    require(sys.flags.isolated and os.geteuid() != 0, 'Use rootless Python in isolated mode')
+    match args:
+        case ['--offline-plan', workspace, podman]:
+            base, _, plan = work_mount_plan([podman], Path(workspace))
+            print(base or '')
+            print(json.dumps(plan))
+        case ['--offline-state', podman, volume, plan]:
+            print(json.dumps(state_mount([podman], volume, PROMPT_TARGET in json.loads(plan))))
+        case ['--offline-verify', podman, cid, plan, volume_identity]:
+            expected = json.loads(plan)
+            expected[STATE_TARGET] = json.loads(volume_identity)
+            verify_work_mounts([podman], cid, expected, online=False)
+        case ['--strict-workspace', workspace]:
+            check_unshared_workspace(Path(workspace).resolve(strict=True), host_mounts(), Path.home().resolve(strict=True))
+        case _:
+            raise ValueError('Use the installed Work Online launcher or sandbox wrapper')
+
+
 def main():
+    if Path(__file__) != PROGRAM:
+        return checkout_check(sys.argv[1:])
     os.chdir('/')
     os.environ.update(PATH='/usr/sbin:/usr/bin:/sbin:/bin', LC_ALL='C')
     require(Path(__file__) == PROGRAM and sys.flags.isolated, f'Use the installed {PROGRAM}')

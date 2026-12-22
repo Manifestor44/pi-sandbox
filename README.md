@@ -40,7 +40,7 @@ ${XDG_STATE_HOME:-~/.local/state}/pi-sandbox/active-workspace
 
 - Linux with rootless Podman
 - `podman-compose`
-- Bash 5+
+- Bash 5+ and Python 3.10+ for the host wrapper
 - Fish for the interactive frontend
 - `fzf` for the preferred picker; Fish provides a numbered fallback
 
@@ -173,7 +173,7 @@ sandbox proxy-logs
 
 ## Pi data
 
-Strict Mode persists `/home/dev/.pi` in the `pi-state` volume and applies user mounts from `~/.local/share/pi` in `compose/user.agent.pi.override.yml`. This state is intentionally shared when switching workspaces.
+Strict Mode persists `/home/dev/.pi` in the `pi-state` volume and applies user mounts from `~/.local/share/pi` in `compose/user.agent.pi.override.yml`. This state is intentionally shared when switching workspaces. Strict mounts the host skill tree and `APPEND_SYSTEM.md` read-only under its Pi agent directory. The wrapper rejects a Strict startup or live workspace switch if the writable workspace would expose the shared resources or marker directory, including via a bind alias.
 
 ## Work Mode (offline)
 
@@ -187,9 +187,9 @@ sandbox work online ~/Projects/my-project
 
 Only Fish supplies the picker. With `scripts/sandbox.sh`, pass the workspace path explicitly. Neither mode changes the active Strict workspace or its runtime. Do not run multiple Work sessions for the same workspace concurrently.
 
-Offline Work uses `compose/work.yml` **alone**, not as a Strict override. It uses the existing `pi-agent:local` image and refuses to start the container unless Podman reports network mode `none`. No provider login is needed. See [ADR 0002](docs/adr/0002-separate-offline-work-mode.md). For explicit IPv4 access, `sandbox work online` uses the [installed host launcher](docs/work-online.md). It does not install it or fall back to a checkout copy. Never enable networking by editing the offline Compose file.
+Offline Work uses its own `compose/work.yml`, not a Strict override. It adds [shared Pi resources](#optional-shared-pi-resources) only if enabled. It uses the existing `pi-agent:local` image and refuses to start the container unless Podman reports network mode `none` and the expected mounts. No provider login is needed. See [ADR 0002](docs/adr/0002-separate-offline-work-mode.md). For explicit IPv4 access, `sandbox work online` uses the [installed host launcher](docs/work-online.md). It does not install it or fall back to a checkout copy. Never enable networking by editing the offline Compose file.
 
-The only host bind is the writable workspace. Choose a directory without secrets or sockets: **everything inside it is visible**, including ignored files. Host Pi data, dotfiles, provider secrets and the Podman socket are not mounted. Podman's automatic proxy environment variables are explicitly cleared.
+By default the only host bind is the writable workspace. Choose a directory without secrets or sockets: **everything inside it is visible**, including ignored files. The host Pi state, dotfiles, provider secrets and the Podman socket are not mounted. Podman's automatic proxy environment variables are explicitly cleared.
 
 Run a host smoke test as the normal Podman user from the sandbox repository. Replace `my-project` with an existing disposable workspace:
 
@@ -208,6 +208,31 @@ scripts/sandbox.sh work "$HOME/Projects/my-project" sh -ec '
 ```
 
 When the command exits, the wrapper removes the offline container but preserves the workspace and the named volume `pi-work-<id>-pi-state`. The ID is derived from the canonical workspace path, just as in Work Online. Moving the workspace changes its ID. Create a file under `~/.pi` to check that it survives a new session but is absent in a different workspace.
+
+### Optional shared Pi resources
+
+Off by default. To enable them once for **both** Work modes, first [upgrade the installed Work Online launcher](docs/work-online.md#one-time-administrator-action-only-after-review-and-approval) if you use it, then create this marker on the host as your normal Podman user:
+
+```bash
+mkdir -p "$HOME/.config/pi-sandbox"
+touch "$HOME/.config/pi-sandbox/work-shared-resources"
+```
+
+Remove that file to disable sharing for new sessions. A running session keeps its mounts until it exits. The marker is a regular file at that fixed path (independent of `XDG_CONFIG_HOME`); its contents are ignored. Neither the marker nor its directory is mounted by this feature.
+
+| Existing chezmoi-managed resource (relative to `~/.local/share/pi`) | Read-only mount in Work |
+| --- | --- |
+| `skills/karpathy-skills/skills/` | `/home/dev/.agents/skills/karpathy` |
+| `skills/mattpocock-skills/skills/` | `/home/dev/.agents/skills/mattpocock` |
+| `agent/APPEND_SYSTEM.md` | `/home/dev/.pi/agent/APPEND_SYSTEM.md` |
+
+With the marker present, all three sources must exist and be readable, and each skill tree must contain a readable `SKILL.md`. Only missing marker paths mean opt-out; symlinked, malformed or inaccessible marker paths are errors. Work rejects symlinked sources or entries, hard-linked files, `.git` entries, special files, nested resource mounts, writable workspace overlap (including bind aliases), and unexpected Podman mount metadata. Before executing the requested command, it checks the actual mountpoints, filesystem roots, device/inode pairs and `ro`/`rw` flags for the workspace, Pi volume and any shared binds. The rest of the kernel mount table must match exact Podman/system targets for that mode; CPU thermal masks may vary by CPU index. Unexpected mounts, including below `/workspace`, are rejected. The Git checkout roots are not shared. The private Work volume is still shared only by Offline and Online Work for the same workspace; no settings, extensions or credentials are shared with Strict.
+
+Pi discovers the resources natively. The file mount hides an existing regular Work `APPEND_SYSTEM.md` without replacing it; the runtime may create an empty mountpoint if none exists. A symlink or wrong file type at the target (or a symlinked `agent` directory) is rejected. A trusted project `.pi/APPEND_SYSTEM.md` still takes precedence.
+
+These are live read-only binds, not immutable snapshots. Before opting in, Work reads the kernel mount tables of all running containers in the same local rootless Podman store, regardless of project or name. Writable aliases or an unreadable mount table block startup, including for an old Strict container whose skill bind was created writable. Applying the Strict change requires a separately approved recreate; changing YAML does not change a running mount. Keep reviewed content and trusted Compose configuration, and do not update resources, move host mounts or start/reconfigure runtimes outside the wrapper while sharing is in use. Avoid concurrent Strict lifecycle changes while any sharing session is active. Even with the marker removed, new Work sessions reject a workspace that would expose the existing shared files or marker directory via a writable bind. The alias check is a startup snapshot, not a monitor of later changes or of containers in other Podman stores. Read-only does not prevent reading or export by Work Online.
+
+**Host acceptance:** With the marker absent, run both modes in a disposable workspace and confirm only the workspace bind and its Pi volume are present. With sharing enabled, an old Strict instance with writable skills must block Work. After the approved Strict recreate, start each Work mode separately and check `podman inspect` for exactly three additional binds with `RW: false`. In each Work container, check the exact targets and flags (e.g. `findmnt -no TARGET,OPTIONS -T /home/dev/.pi/agent/APPEND_SYSTEM.md`) and compare `stat -Lc '%d:%i'` at each target with the corresponding host source. Check Pi discovery without login or a model request, and the absence of checkout metadata and the Strict status bar. Use a harmless state file to verify persistence across both modes and isolation from a second workspace. Remove the marker and repeat the two-mount check. Repeat the [network checks for Work Online](docs/work-online.md#run-and-verify-on-the-host) with sharing enabled; Offline still must have only loopback, and Work must not change the active Strict workspace or restart Strict.
 
 ### Wrapper host acceptance
 
@@ -231,7 +256,7 @@ tests/static_test.sh
 tests/sandbox_test.sh
 tests/entrypoint_test.sh
 tests/work_mode_test.sh  # uses mikefarah/yq and jq from the base image
-python3 -IB tests/work_online_test.py  # no Podman or sudo
+python3 -IB tests/work_online_test.py  # uses util-linux findmnt; no Podman or sudo
 ```
 
 Then run the host smoke test, which requires real Fish, Podman, and `podman-compose`:

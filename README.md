@@ -145,6 +145,29 @@ GIT_TARBALL_SHA256
 YQ_VERSION
 ```
 
+### Updating Pi
+
+```fish
+sandbox update pi 1.10.0  # example: supply the exact published version you want
+```
+
+This builds only the Pi candidate (and the matching base if missing), using the existing cache. The version must be `MAJOR.MINOR.PATCH`; the argument overrides `PI_VERSION`. Before replacing the active tag, the wrapper compares the image label with `pi --version` in a disposable, unprivileged container without network access, host data mounts or persistent state. It then verifies the installed image ID and prints the retained image reference. If an active image was replaced, it prints its rollback reference as well.
+
+The command reports the image version alongside the Dockerfile default; it does not edit the Dockerfile. A later plain `sandbox build pi` or `sandbox rebuild pi` uses that default unless you explicitly set `PI_VERSION`. Reusing a retained image by ID avoids a rebuild; pinning the Pi version alone does not pin every build dependency.
+
+By default the update targets `pi-agent:local`, so only **new** Offline and Online Work sessions use the new version. A different `TAG` targets that tag instead and leaves the Work image alone. Running Work containers and their state are not restarted or removed. The standard Strict project is restarted only after an explicit terminal confirmation, and only if its running agent uses the updated tag but not the updated image ID. A stopped Strict runtime stays stopped; decline or defer the restart if a shared-resources Work session is active. An approved restart uses the verified local tag for the agent without pulling it. The wrapper checks the new Strict agent's image ID and runs `sandbox validate`.
+
+`update`, `build`, `rebuild`, `rebuild-no-cache` and `cleanup` serialize image mutations in the same local Podman store. A competing command exits without modifying images; retry when the other command finishes. Do not run image mutations directly through Podman or change Strict lifecycle/configuration in parallel with an update. Those actions are not covered by the image lock.
+
+To roll back, wait for the update to finish and retag the printed rollback image. For `TAG=local`:
+
+```fish
+set rollback 'localhost/pi-agent-rollback:REPLACE_WITH_IMAGE_ID'
+podman --remote=false tag "$rollback" localhost/pi-agent:local
+```
+
+Use the updated tag in place of `local` if you chose a different `TAG`. A first install has no previous image at that tag to restore. If Strict had been left running on an older image, the command prints a separate Strict rollback reference before restarting it. A failed Strict restart or smoke check leaves the verified image tag installed; rollback is manual. Restart Strict separately when ready, using the same `TAG`. Image rollback does not revert changes already written to persistent state.
+
 ## Provider secrets
 
 Create the host secret directory with restrictive permissions:

@@ -11,7 +11,8 @@ export XDG_CONFIG_HOME="$TEST_ROOT/config"
 export XDG_STATE_HOME="$TEST_ROOT/state"
 export PI_SANDBOX_ENV_FILE="$TEST_ROOT/legacy.env"
 export PATH="$TEST_ROOT/bin:$PATH"
-export STUB_LOG="$TEST_ROOT/commands.log"
+export STUB_LOG="$TEST_ROOT/commands.log" STUB_GRAPHROOT="$TEST_ROOT/graphroot"
+mkdir -p "$STUB_GRAPHROOT"
 export STUB_WORK_CREATED="$TEST_ROOT/work-container"
 export STUB_STATE_VOLUME="$TEST_ROOT/work-pi-state" STUB_MOUNT_FIXTURE="$REPO_ROOT/tests/work_mount_fixture.py"
 mkdir -p "$HOME" "$TEST_ROOT/bin" "$TEST_ROOT/data/projects/alpha" "$TEST_ROOT/data/projects/beta" "$STUB_STATE_VOLUME"
@@ -61,6 +62,18 @@ fi
 if [[ $arguments == *' up -d '* && ${WORKSPACE_ROOT:-} == "${STUB_FAIL_WORKSPACE:-never}" ]]; then
   exit 42
 fi
+if [[ $arguments == *' up -d '* && -n ${STUB_STRICT_RESTARTED:-} ]]; then
+  while [[ $# -gt 1 ]]; do
+    if [[ $1 == -f && $2 == */verified-agent.yml ]]; then
+      grep -Fx "    image: localhost/pi-agent:${TAG:-local}" "$2" >/dev/null &&
+        grep -Fx '    pull_policy: never' "$2" >/dev/null || exit 17
+      touch "$STUB_STRICT_RESTARTED"
+      exit 0
+    fi
+    shift
+  done
+  exit 17
+fi
 STUB
 
 cat > "$TEST_ROOT/bin/podman" <<'STUB'
@@ -76,6 +89,7 @@ if [[ ${1:-} == --remote=false ]]; then
   local_mode=1
   shift
 fi
+while [[ ${1:-} == --default-mounts-file=* || ${1:-} == --hooks-dir=* ]]; do shift; done
 case "${1:-}" in
   ps)
     if [[ ${2:-} == --remote=false ]]; then
@@ -88,7 +102,57 @@ case "${1:-}" in
       printf '%s\n' 0123456789ab
     fi
     ;;
-  info) printf '%s\n' "${STUB_ROOTLESS:-true}" ;;
+  info)
+    if [[ $* == *'.Store.GraphRoot'* ]]; then
+      printf '%s\n' "$STUB_GRAPHROOT"
+    else
+      printf '%s\n' "${STUB_ROOTLESS:-true}"
+    fi
+    ;;
+  build)
+    if [[ -n ${STUB_PAUSE_BUILD:-} ]]; then
+      touch "$STUB_PAUSE_BUILD.ready"
+      read -r _ < "$STUB_PAUSE_BUILD"
+    fi
+    [[ -n ${STUB_UPDATE_STORE:-} ]] || exit 0
+    [[ ${STUB_BUILD_FAILURE:-0} == 0 ]] || exit 42
+    while [[ $# -gt 1 ]]; do
+      case $1 in
+        --iidfile) printf 'sha256:%s\n' "$STUB_CANDIDATE_ID" > "$2"; shift ;;
+        -t) printf '%s\n' "$STUB_OLD_ID" > "$STUB_UPDATE_STORE/${2#localhost/}"; shift ;;
+      esac
+      shift
+    done
+    ;;
+  create)
+    [[ -n ${STUB_UPDATE_STORE:-} && $local_mode == 1 ]] || exit 17
+    while [[ $# -gt 1 ]]; do
+      if [[ $1 == --cidfile ]]; then
+        printf '%s\n' "$STUB_PROBE_ID" > "$2"
+        break
+      fi
+      shift
+    done
+    printf '%s\n' "$STUB_PROBE_ID"
+    ;;
+  start)
+    if [[ ${2:-} == --attach ]]; then
+      if [[ -n ${STUB_MOVE_ACTIVE_ON_PROBE:-} ]]; then
+        printf '%s\n' "$STUB_MOVE_ACTIVE_ON_PROBE" > "$STUB_UPDATE_STORE/pi-agent:local"
+      fi
+      printf '%s\n' "${STUB_CLI_VERSION:-1.12.3}"
+      exit "${STUB_PROBE_FAILURE:-0}"
+    fi
+    ;;
+  tag)
+    [[ -n ${STUB_UPDATE_STORE:-} && $local_mode == 1 ]] || exit 17
+    target=${3#localhost/}
+    image_id=${2#sha256:}
+    if [[ $target == pi-agent:* && ${STUB_ACTIVATION_DRIFT:-0} == 1 ]]; then
+      image_id=$STUB_OLD_ID
+    fi
+    printf '%s\n' "$image_id" > "$STUB_UPDATE_STORE/$target"
+    ;;
   volume) printf '%s\n' "$STUB_STATE_VOLUME" ;;
   exec)
     if [[ ${2:-} == --workdir && ${5:-} == /bin/sh ]]; then
@@ -97,7 +161,20 @@ case "${1:-}" in
     fi
     exit "${STUB_EXEC_STATUS:-0}"
     ;;
-  rm) rm -f "$STUB_WORK_CREATED" ;;
+  rm)
+    [[ ${2:-} == --ignore ]] || rm -f "$STUB_WORK_CREATED"
+    ;;
+  container)
+    if [[ $* == *'HostConfig.NetworkMode'* ]]; then
+      printf '%s\n' "${STUB_PROBE_ISOLATION:-none 0 false}"
+    elif [[ $* == *'.State.Running'* ]]; then
+      image_id=$STUB_STRICT_ID
+      if [[ -f $STUB_STRICT_RESTARTED ]]; then
+        image_id=${STUB_RESTART_IMAGE_ID:-$(<"$STUB_UPDATE_STORE/pi-agent:local")}
+      fi
+      printf '%s %s sha256:%s\n' "${STUB_STRICT_RUNNING:-true}" "${STUB_STRICT_IMAGE:-localhost/pi-agent:local}" "$image_id"
+    fi
+    ;;
   inspect)
     if [[ $* == *'HostConfig.NetworkMode'* ]]; then
       printf '%s\n' "${STUB_WORK_NETWORK:-none}"
@@ -127,8 +204,22 @@ case "${1:-}" in
     fi
     ;;
   image)
-    if [[ ${2:-} == exists ]]; then
-      [[ ${STUB_IMAGE_EXISTS:-0} == 1 ]]
+    if [[ -z ${STUB_UPDATE_STORE:-} ]]; then
+      [[ ${2:-} == exists && ${STUB_IMAGE_EXISTS:-0} == 1 ]]
+      exit $?
+    fi
+    reference=${*: -1}
+    if [[ $2 == exists ]]; then
+      [[ $reference != "${STUB_STORAGE_ERROR:-}" ]] || exit 125
+      [[ -f $STUB_UPDATE_STORE/${reference#localhost/} ]]
+    elif [[ $* == *'pi-version'* ]]; then
+      if [[ ${reference#sha256:} == "$STUB_CANDIDATE_ID" ]]; then
+        printf '%s\n' "${STUB_CANDIDATE_VERSION:-1.12.3}"
+      else
+        printf '%s\n' 1.10.0
+      fi
+    else
+      printf 'sha256:%s\n' "$(<"$STUB_UPDATE_STORE/${reference#localhost/}")"
     fi
     ;;
 esac
@@ -219,6 +310,169 @@ assert_contains '--pull' "$STUB_LOG"
 : > "$STUB_LOG"
 STUB_IMAGE_EXISTS=1 env -u PI_VERSION "$BACKEND" build pi >/dev/null
 assert_not_contains 'PI_VERSION=' "$STUB_LOG"
+
+printf '%s\n' 'test: rebuild-no-cache still forwards build options and recreates Strict without confirmation'
+: > "$STUB_LOG"
+STUB_IMAGE_EXISTS=1 "$BACKEND" rebuild-no-cache pi --pull >/dev/null
+assert_contains 'build --no-cache --pull' "$STUB_LOG"
+assert_contains ' down ' "$STUB_LOG"
+assert_contains ' up -d ' "$STUB_LOG"
+
+printf '%s\n' 'test: Pi update verifies an isolated candidate before switching the image tag'
+(
+  export STUB_UPDATE_STORE="$TEST_ROOT/images"
+  export STUB_OLD_ID=$(printf 'a%.0s' {1..64}) STUB_CANDIDATE_ID=$(printf 'b%.0s' {1..64}) STUB_PROBE_ID=$(printf 'c%.0s' {1..64})
+  mkdir -p "$STUB_UPDATE_STORE"
+  printf '%s\n' "$STUB_OLD_ID" > "$STUB_UPDATE_STORE/pi-agent:local"
+  touch "$STUB_UPDATE_STORE/agent-sandbox-base:local"
+  : > "$STUB_LOG"
+  PI_VERSION=9.9.9 "$BACKEND" update pi 1.12.3 </dev/null > "$TEST_ROOT/update.out"
+  assert_eq "$STUB_CANDIDATE_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:local")" 'installed candidate ID'
+  assert_eq "$STUB_OLD_ID" "$(<"$STUB_UPDATE_STORE/pi-agent-rollback:$STUB_OLD_ID")" 'retained previous image'
+  assert_contains 'PI_VERSION=1.12.3' "$STUB_LOG"
+  assert_not_contains 'PI_VERSION=9.9.9' "$STUB_LOG"
+  assert_not_contains '--no-cache' "$STUB_LOG"
+  assert_not_contains 'images/base' "$STUB_LOG"
+  assert_not_contains 'images/proxy' "$STUB_LOG"
+  for option in --network=none --http-proxy=false --env-host=false --cap-drop=ALL --security-opt=no-new-privileges \
+      --image-volume=ignore --read-only --default-mounts-file=/dev/null; do
+    assert_contains "$option" "$STUB_LOG"
+  done
+  assert_contains "start --attach $STUB_PROBE_ID" "$STUB_LOG"
+  assert_not_contains ' down ' "$STUB_LOG"
+  assert_not_contains ' up -d ' "$STUB_LOG"
+  assert_contains 'Dockerfile default: 1.10.0' "$TEST_ROOT/update.out"
+  assert_contains 'Installed Pi 1.12.3' "$TEST_ROOT/update.out"
+  assert_contains 'Installed version differs from the Dockerfile default' "$TEST_ROOT/update.out"
+  grep -E -- '--default-mounts-file=/dev/null .*start --attach ' "$STUB_LOG" >/dev/null || \
+    fail 'candidate startup did not suppress default mounts and hooks'
+
+  printf '%s\n' 'test: invalid version, probe failure and rollback collision never replace the active tag'
+  : > "$STUB_LOG"
+  for invalid in latest '1.*' '^1.12.3' v1.12.3 01.12.3 1.12.3-beta; do
+    if "$BACKEND" update pi "$invalid" >/dev/null 2>&1; then fail "accepted version $invalid"; fi
+  done
+  assert_eq '' "$(<"$STUB_LOG")" 'invalid versions did not touch Podman'
+  printf '%s\n' "$STUB_OLD_ID" > "$STUB_UPDATE_STORE/pi-agent:local"
+  for envarg in 'STUB_ROOTLESS=false' 'STUB_BUILD_FAILURE=1' 'STUB_CANDIDATE_VERSION=1.12.4' 'STUB_CLI_VERSION=1.12.4' 'STUB_PROBE_FAILURE=42' \
+    'STUB_PROBE_ISOLATION=none 1 false' 'STUB_PROBE_ISOLATION=pasta 0 false' 'STUB_PROBE_ISOLATION=none 0 true' \
+    'STUB_STORAGE_ERROR=localhost/pi-agent:local'; do
+    : > "$STUB_LOG"
+    if env "$envarg" "$BACKEND" update pi 1.12.3 > "$TEST_ROOT/update.failed" 2>&1; then fail "update accepted $envarg"; fi
+    assert_eq "$STUB_OLD_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:local")" "active tag after $envarg"
+    assert_not_contains ' tag ' "$STUB_LOG"
+    assert_not_contains ' down ' "$STUB_LOG"
+    if [[ $envarg == STUB_PROBE_ISOLATION=* || $envarg == STUB_CANDIDATE_VERSION=* ]]; then
+      assert_not_contains ' start --attach ' "$STUB_LOG"
+    fi
+  done
+  rollback_tag="pi-agent-rollback:$STUB_OLD_ID"
+  printf '%s\n' "$STUB_CANDIDATE_ID" > "$STUB_UPDATE_STORE/$rollback_tag"
+  if "$BACKEND" update pi 1.12.3 > "$TEST_ROOT/update.collision" 2>&1; then fail 'overwrote a rollback tag collision'; fi
+  assert_contains 'Image tag collision:' "$TEST_ROOT/update.collision"
+  assert_eq "$STUB_OLD_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:local")" 'active tag after collision'
+  assert_eq "$STUB_CANDIDATE_ID" "$(<"$STUB_UPDATE_STORE/$rollback_tag")" 'tag collision left intact'
+  printf '%s\n' "$STUB_OLD_ID" > "$STUB_UPDATE_STORE/$rollback_tag"
+
+  printf '%s\n' 'test: the update does not overwrite an external tag change observed before activation'
+  if STUB_MOVE_ACTIVE_ON_PROBE="$STUB_PROBE_ID" "$BACKEND" update pi 1.12.3 > "$TEST_ROOT/update.changed" 2>&1; then
+    fail 'update did not reject an external tag change'
+  fi
+  assert_contains 'Image tag changed during update:' "$TEST_ROOT/update.changed"
+  assert_eq "$STUB_PROBE_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:local")" 'external tag left intact'
+  printf '%s\n' "$STUB_OLD_ID" > "$STUB_UPDATE_STORE/pi-agent:local"
+
+  printf '%s\n' 'test: update supports a missing tagged base and agent; activation checks the real ID'
+  if STUB_ACTIVATION_DRIFT=1 "$BACKEND" update pi 1.12.3 > "$TEST_ROOT/update.drift" 2>&1; then fail 'wrong activated ID was accepted'; fi
+  assert_contains 'Activated image ID does not match' "$TEST_ROOT/update.drift"
+  assert_eq "$STUB_OLD_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:local")" 'unchanged active tag after rejected activation'
+  : > "$STUB_LOG"
+  if TAG=preview STUB_BUILD_FAILURE=1 "$BACKEND" update pi 1.12.3 > "$TEST_ROOT/update.base-failed" 2>&1; then
+    fail 'a failed base build was accepted'
+  fi
+  [[ ! -e $STUB_UPDATE_STORE/pi-agent:preview ]] || fail 'a failed first install created an active tag'
+  assert_not_contains '--iidfile' "$STUB_LOG"
+  TAG=preview "$BACKEND" update pi 1.12.3 > "$TEST_ROOT/update.fresh"
+  assert_eq "$STUB_CANDIDATE_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:preview")" 'fresh tag installed after build and verification'
+  assert_eq "$STUB_OLD_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:local")" 'custom TAG did not change Work image'
+  assert_contains 'images/base' "$STUB_LOG"
+  assert_contains 'No existing localhost/pi-agent:preview' "$TEST_ROOT/update.fresh"
+  assert_contains 'Base image not found; building localhost/agent-sandbox-base:preview first.' "$TEST_ROOT/update.fresh"
+  assert_not_contains 'Rollback image' "$TEST_ROOT/update.fresh"
+  "$BACKEND" update pi 1.12.3 >/dev/null
+
+  printf '%s\n' 'test: separate checkouts share the lock for the same image store'
+  second_checkout="$TEST_ROOT/second-checkout"
+  mkdir -p "$second_checkout/images/agents"
+  cp -R "$REPO_ROOT/scripts" "$second_checkout/"
+  cp -R "$REPO_ROOT/images/agents/pi" "$second_checkout/images/agents/"
+  second_backend="$second_checkout/scripts/sandbox.sh"
+  mkfifo "$TEST_ROOT/build-gate"
+  exec {gate}<> "$TEST_ROOT/build-gate"
+  : > "$STUB_LOG"
+  STUB_PAUSE_BUILD="$TEST_ROOT/build-gate" "$BACKEND" build base > /dev/null &
+  build_pid=$!
+  for ((attempt=0; attempt<100; attempt++)); do
+    [[ ! -e $TEST_ROOT/build-gate.ready ]] || break
+    sleep .02
+  done
+  update_status=0 cleanup_status=0
+  (
+    cd "$second_checkout"
+    TAG=preview XDG_STATE_HOME="$TEST_ROOT/second-state" "$second_backend" update pi 1.12.3
+  ) > "$TEST_ROOT/update.busy" 2>&1 || update_status=$?
+  XDG_STATE_HOME="$TEST_ROOT/second-state" "$second_backend" cleanup > "$TEST_ROOT/cleanup.busy" 2>&1 || cleanup_status=$?
+  printf 'continue\n' >&"$gate"
+  wait "$build_pid"
+  exec {gate}>&-
+  assert_eq 75 "$update_status" 'update in the second checkout rejected a busy store'
+  assert_eq 75 "$cleanup_status" 'cleanup in the second checkout rejected a busy store'
+  assert_contains 'Another sandbox image operation' "$TEST_ROOT/update.busy"
+  assert_contains 'Another sandbox image operation' "$TEST_ROOT/cleanup.busy"
+  assert_not_contains '--iidfile' "$STUB_LOG"
+  assert_not_contains 'image prune' "$STUB_LOG"
+  TAG=preview "$second_backend" update pi 1.12.3 >/dev/null
+
+  if command -v script >/dev/null; then
+    printf '%s\n' 'test: only an explicit terminal confirmation restarts Strict; Work remains running'
+    export STUB_RUNTIME_RUNNING=1 STUB_STRICT_RESTARTED="$TEST_ROOT/strict-restarted"
+    export STUB_STRICT_ID=$(printf 'd%.0s' {1..64})
+    touch "$STUB_WORK_CREATED"
+    : > "$STUB_LOG"
+    "$BACKEND" update pi 1.12.3 <<< yes > "$TEST_ROOT/update.out"
+    script -qec "'$BACKEND' update pi 1.12.3" /dev/null <<< no > "$TEST_ROOT/update.declined"
+    assert_contains 'Restart Strict now?' "$TEST_ROOT/update.declined"
+    script -qec "'$BACKEND' update pi 1.12.3" /dev/null < /dev/null > "$TEST_ROOT/update.eof"
+    STUB_STRICT_RUNNING=false script -qec "'$BACKEND' update pi 1.12.3" /dev/null <<< yes > "$TEST_ROOT/update.stopped"
+    STUB_STRICT_IMAGE=localhost/pi-agent:other script -qec "'$BACKEND' update pi 1.12.3" /dev/null <<< yes > "$TEST_ROOT/update.other"
+    assert_not_contains 'Restart Strict now?' "$TEST_ROOT/update.stopped"
+    assert_not_contains 'Restart Strict now?' "$TEST_ROOT/update.other"
+    assert_not_contains ' down ' "$STUB_LOG"
+    assert_not_contains ' up -d ' "$STUB_LOG"
+    : > "$STUB_LOG"
+    script -qec "'$BACKEND' update pi 1.12.3" /dev/null <<< yes > "$TEST_ROOT/update.accepted"
+    assert_contains ' down ' "$STUB_LOG"
+    assert_contains ' up -d --no-build ' "$STUB_LOG"
+    assert_contains '-p pi-sandbox-build' "$STUB_LOG"
+    assert_contains '/verified-agent.yml up -d --no-build ' "$STUB_LOG"
+    assert_contains 'Strict is running the verified Pi image' "$TEST_ROOT/update.accepted"
+    assert_contains 'policy: OK' "$TEST_ROOT/update.accepted"
+    assert_eq "$STUB_STRICT_ID" "$(<"$STUB_UPDATE_STORE/pi-agent-rollback:$STUB_STRICT_ID")" 'retained Strict image that predates the former active tag'
+    assert_eq "$alpha" "$(<"$XDG_STATE_HOME/pi-sandbox/active-workspace")" 'Strict workspace unchanged'
+    assert_not_contains 'compose/work.yml' "$STUB_LOG"
+    assert_not_contains 'volume rm' "$STUB_LOG"
+    rm -f "$STUB_STRICT_RESTARTED"
+    if STUB_RESTART_IMAGE_ID="$STUB_OLD_ID" script -qec "'$BACKEND' update pi 1.12.3" /dev/null <<< yes > "$TEST_ROOT/update.strict-drift"; then
+      fail 'wrong restarted Strict image ID was accepted'
+    fi
+    assert_contains 'Strict is not running the verified Pi image' "$TEST_ROOT/update.strict-drift"
+    assert_eq "$STUB_CANDIDATE_ID" "$(<"$STUB_UPDATE_STORE/pi-agent:local")" 'verified tag remains installed after Strict restart failure'
+    [[ -f $STUB_WORK_CREATED ]] || fail 'Work container was interrupted'
+    rm -f "$STUB_WORK_CREATED"
+  else
+    printf '%s\n' 'skip: terminal confirmation checks (script not installed)'
+  fi
+)
 
 printf '%s\n' 'test: legacy external workspace is imported only when state is absent'
 rm -f "$XDG_STATE_HOME/pi-sandbox/active-workspace"
@@ -461,21 +715,24 @@ head -n 1
 STUB
   chmod +x "$PI_SANDBOX_ROOT/scripts/sandbox.sh" "$TEST_ROOT/bin/fzf"
   : > "$STUB_LOG"
-  fish --no-config -c 'source "$argv[1]"; sandbox work; and sandbox work online; and sandbox work /explicit pi' \
+  fish --no-config -c 'source "$argv[1]"; sandbox work; and sandbox work online; and sandbox work /explicit pi; and sandbox update pi 1.12.3' \
     "$REPO_ROOT/scripts/sandbox.fish"
   selected=$(printf '%q' "$PICKED_WORKSPACE")
   assert_contains "work $selected" "$STUB_LOG"
   assert_contains "work online $selected" "$STUB_LOG"
   assert_contains 'work /explicit pi' "$STUB_LOG"
+  assert_contains 'update pi 1.12.3' "$STUB_LOG"
   assert_not_contains 'workspace use' "$STUB_LOG"
 
-  printf '%s\n' 'test: Fish completes the Work command, explicit online mode and workspace directories'
+  printf '%s\n' 'test: Fish completes Work commands, workspace directories and Pi update'
   cd "$REPO_ROOT"
-  fish --no-config -c 'source scripts/sandbox.fish; complete -C "sandbox wo"; complete -C "sandbox work on"; complete -C "sandbox work online docs/ad"' \
+  fish --no-config -c 'source scripts/sandbox.fish; complete -C "sandbox wo"; complete -C "sandbox work on"; complete -C "sandbox work online docs/ad"; complete -C "sandbox upd"; complete -C "sandbox update p"' \
     > "$TEST_ROOT/completions"
   assert_contains 'work' "$TEST_ROOT/completions"
   assert_contains $'online\tOpen Work with public IPv4' "$TEST_ROOT/completions"
   assert_contains 'docs/adr/' "$TEST_ROOT/completions"
+  assert_contains 'update' "$TEST_ROOT/completions"
+  assert_contains $'pi\tUpdate the Pi agent image' "$TEST_ROOT/completions"
 else
   printf '%s\n' 'skip: Fish Work picker and completion checks (fish not installed)'
 fi

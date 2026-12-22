@@ -12,6 +12,7 @@ WORKSPACES_FILE="${PI_SANDBOX_WORKSPACES_FILE:-${CONFIG_HOME}/pi-sandbox/workspa
 ACTIVE_WORKSPACE_FILE="${PI_SANDBOX_ACTIVE_WORKSPACE_FILE:-${STATE_HOME}/pi-sandbox/active-workspace}"
 LEGACY_ENV_FILE="${PI_SANDBOX_ENV_FILE:-${SANDBOX_ROOT}/.env}"
 
+COMPOSE_OPTIONS=()
 COMPOSE_FILES=(
   -f "$SANDBOX_ROOT/compose/base.yml"
   -f "$SANDBOX_ROOT/compose/agent.pi.yml"
@@ -47,6 +48,7 @@ Images:
   build [base|proxy|pi|all] [OPTS]  Build images only
   rebuild [TARGET] [OPTS]           Build, then recreate the runtime
   rebuild-no-cache [TARGET] [OPTS]  Rebuild without cache, then recreate
+  update pi VERSION                Verify and install an exact Pi image version
   cleanup                           Remove dangling and legacy build artifacts
 
 Operations:
@@ -205,7 +207,7 @@ compose() {
   (
     cd "$SANDBOX_ROOT" || exit 1
     env SANDBOX_ROOT="$SANDBOX_ROOT" WORKSPACE_ROOT="$workspace" \
-      "$PODMAN_COMPOSE" "${COMPOSE_FILES[@]}" "$@"
+      "$PODMAN_COMPOSE" "${COMPOSE_OPTIONS[@]}" "${COMPOSE_FILES[@]}" "$@"
   )
 }
 
@@ -552,12 +554,40 @@ build_proxy() {
 }
 
 build_pi() {
-  local tag=$1
-  shift
-  local options=("$@") args=(--build-arg "BASE_IMAGE=agent-sandbox-base:$tag" --build-arg "TZ=${TZ:-Europe/Berlin}")
+  local base=$1 image=$2
+  shift 2
+  local options=("$@") args=(--build-arg "BASE_IMAGE=$base" --build-arg "TZ=${TZ:-Europe/Berlin}")
   append_env_build_arg args PI_VERSION PI_VERSION
   append_env_build_arg args PI_EXTRA_PACKAGES EXTRA_PACKAGES
-  "$PODMAN" build "${options[@]}" "${args[@]}" -t "pi-agent:$tag" "$SANDBOX_ROOT/images/agents/pi"
+  [[ -z $image ]] || args+=(-t "$image")
+  "$PODMAN" build "${options[@]}" "${args[@]}" "$SANDBOX_ROOT/images/agents/pi"
+}
+
+lock_image_store() {
+  local graphroot result=0
+  require_command "$PODMAN" || return $?
+  graphroot=$("$PODMAN" info --format '{{.Store.GraphRoot}}') || return $?
+  if [[ $graphroot != /* || ! -d $graphroot ]]; then
+    error 'Cannot lock the local Podman image store.'
+    return 1
+  fi
+  # Lock the directory itself: all wrapper invocations targeting this store
+  # share its inode, regardless of checkout, TAG or XDG state directory.
+  exec {IMAGE_LOCK_FD}< "$graphroot" || return $?
+  # The inherited descriptor shares the lock with this Bash process.
+  python3 -IB -c '
+import fcntl, sys
+try:
+    fcntl.flock(int(sys.argv[1]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)
+' "$IMAGE_LOCK_FD" || result=$?
+  case $result in
+    0) ;;
+    75) error 'Another sandbox image operation is using this Podman store. Retry when it finishes.' ;;
+    *) error 'Could not lock the Podman image store.' ;;
+  esac
+  return "$result"
 }
 
 run_build() {
@@ -575,7 +605,7 @@ run_build() {
   options=("$@")
   [[ $action != rebuild-no-cache ]] || options=(--no-cache "${options[@]}")
 
-  require_command "$PODMAN" || return $?
+  lock_image_store || return $?
   case "$target" in
     base)
       build_base "$tag" "${options[@]}" || result=$?
@@ -589,7 +619,7 @@ run_build() {
         build_base "$tag" "${options[@]}" || result=$?
       fi
       if [[ $result -eq 0 ]]; then
-        build_pi "$tag" "${options[@]}" || result=$?
+        build_pi "agent-sandbox-base:$tag" "pi-agent:$tag" "${options[@]}" || result=$?
       fi
       ;;
     all)
@@ -598,7 +628,7 @@ run_build() {
         build_proxy "$tag" "${options[@]}" || result=$?
       fi
       if [[ $result -eq 0 ]]; then
-        build_pi "$tag" "${options[@]}" || result=$?
+        build_pi "agent-sandbox-base:$tag" "pi-agent:$tag" "${options[@]}" || result=$?
       fi
       ;;
   esac
@@ -607,12 +637,205 @@ run_build() {
   if [[ $action != build ]]; then
     local workspace
     workspace=$(active_workspace) || return 1
-    check_strict_workspace "$workspace" && compose "$workspace" down && compose "$workspace" up -d
+    restart_strict "$workspace"
   fi
 }
 
+restart_strict() {
+  local workspace=$1
+  shift
+  check_strict_workspace "$workspace" && compose "$workspace" down && compose "$workspace" up -d "$@"
+}
+
+image_id() {
+  local id
+  id=$("$PODMAN" image inspect --format '{{.Id}}' "$1") || return $?
+  id=${id#sha256:}
+  [[ $id =~ ^[0-9a-f]{64}$ ]] || { error "Invalid image ID for $1"; return 1; }
+  printf '%s\n' "$id"
+}
+
+optional_image_id() {
+  local result=0
+  "$PODMAN" image exists "$1" || result=$?
+  case $result in
+    0) image_id "$1" ;;
+    1) return 0 ;; # Podman uses 1 for a missing image, 125 for a storage error.
+    *) return "$result" ;;
+  esac
+}
+
+save_image_ref() {
+  local id=$1 ref=$2 existing
+  existing=$(optional_image_id "$ref") || return $?
+  if [[ -z $existing ]]; then
+    "$PODMAN" tag "$id" "$ref" || return $?
+    existing=$(image_id "$ref") || return $?
+  fi
+  [[ $existing == "$id" ]] || { error "Image tag collision: $ref"; return 1; }
+}
+
+pi_image_version() {
+  "$PODMAN" image inspect --format '{{ index .Labels "com.mattolson.agentsandbox.pi-version" }}' "$1"
+}
+
+verify_pi_candidate() {
+  local candidate=$1 version=$2 scratch=$3 label probe isolation actual
+  local -a podman=("$PODMAN" --default-mounts-file=/dev/null --hooks-dir="$scratch")
+  label=$(pi_image_version "$candidate") || return $?
+  [[ $label == "$version" ]] || { error "Pi image label is '$label', expected '$version'."; return 1; }
+
+  probe=$("${podman[@]}" create --cidfile "$scratch/cid" --pull=never --network=none \
+    --http-proxy=false --env-host=false --env PI_OFFLINE=1 --no-healthcheck --image-volume=ignore \
+    --privileged=false --cap-drop=ALL --security-opt=no-new-privileges --user=dev --read-only \
+    --read-only-tmpfs=false --workdir / --entrypoint /bin/sh "$candidate" \
+    -ec 'awk "$1" /proc/self/status; exec pi --version' sh \
+    '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ {n++; if ($2 !~ /^0+$/) bad=1}
+     /^NoNewPrivs:/ {nn++; if ($2 != 1) bad=1}
+     END {exit (bad || n != 5 || nn != 1)}') || return $?
+  [[ $probe =~ ^[0-9a-f]{64}$ ]] || { error 'Invalid Pi verification container ID.'; return 1; }
+  isolation=$("${podman[@]}" container inspect --format '{{.HostConfig.NetworkMode}} {{len .Mounts}} {{.HostConfig.Privileged}}' "$probe") || return $?
+  [[ $isolation == 'none 0 false' ]] || { error 'Unexpected isolation on Pi verification container.'; return 1; }
+  actual=$("${podman[@]}" start --attach "$probe") || return $?
+  [[ $actual == "$version" ]] || { error "Pi CLI reports '$actual', expected '$version'."; return 1; }
+}
+
+strict_image_state() {
+  "$PODMAN" container inspect --format '{{.State.Running}} {{.ImageName}} {{.Image}}' "$1"
+}
+
+maybe_restart_updated_strict() {
+  local active=$1 candidate=$2 scratch=$3 workspace cid state running ref id answer old_ref new_cid
+  if [[ ! -t 0 || ! -t 2 ]] || ! workspace=$(read_active_raw); then
+    printf 'Strict was not restarted. Run sandbox restart separately when ready.\n'
+    return 0
+  fi
+  workspace=$(validate_workspace "$workspace") || return $?
+  cid=$(service_container_id "$workspace" agent) || return $?
+  [[ -n $cid ]] || return 0
+  state=$(strict_image_state "$cid") || return $?
+  read -r running ref id <<< "$state"
+  id=${id#sha256:}
+  [[ $running == true && ( $ref == "$active" || $ref == "${active#localhost/}" ) && $id != "$candidate" ]] || return 0
+  [[ $id =~ ^[0-9a-f]{64}$ ]] || { error 'Invalid running Strict image ID.'; return 1; }
+
+  printf 'Restart Strict now? [y/N] ' >&2
+  IFS= read -r answer || answer=''
+  case ${answer,,} in
+    y|yes) ;;
+    *) printf 'Strict was not restarted.\n'; return 0 ;;
+  esac
+  if [[ $(read_active_raw) != "$workspace" || $(service_container_id "$workspace" agent) != "$cid" ||
+        $(strict_image_state "$cid") != "$state" || $(image_id "$active") != "$candidate" ]]; then
+    error 'Strict workspace, container or active image changed during confirmation; not restarting Strict.'
+    return 1
+  fi
+  old_ref="localhost/pi-agent-rollback:$id"
+  save_image_ref "$id" "$old_ref" || return $?
+  printf 'Strict rollback image: %s\n' "$old_ref"
+  # Use the verified local tag, even if a Compose override would otherwise pull an image.
+  printf 'services:\n  agent:\n    image: %s\n    pull_policy: never\n' "$active" > "$scratch/verified-agent.yml" || return $?
+  COMPOSE_FILES+=(-f "$scratch/verified-agent.yml")
+  if ! restart_strict "$workspace" --no-build; then
+    error 'The image is installed, but Strict restart failed. See the Strict rollback image above.'
+    return 1
+  fi
+  new_cid=$(service_container_id "$workspace" agent) || return $?
+  if [[ -z $new_cid ]] || ! state=$(strict_image_state "$new_cid"); then
+    error 'Could not verify the restarted Strict agent.'
+    return 1
+  fi
+  read -r running ref id <<< "$state"
+  if [[ $running != true || ${id#sha256:} != "$candidate" ]]; then
+    error 'Strict is not running the verified Pi image. See the Strict rollback image above.'
+    return 1
+  fi
+  printf 'Strict is running the verified Pi image.\n'
+  validate_runtime "$workspace" || { error 'Strict smoke checks failed. See the Strict rollback image above.'; return 1; }
+}
+
+update_pi() (
+  local version=${2:-} tag=${TAG:-local} podman_bin scratch base active previous previous_version default_version
+  local candidate snapshot rollback='' current result=0
+  if [[ $# -ne 2 || ${1:-} != pi || ${#version} -gt 63 || ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    error 'Usage: sandbox update pi MAJOR.MINOR.PATCH'
+    return 2
+  fi
+  [[ $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]] || { error "Invalid image TAG: $tag"; return 2; }
+  if ! podman_bin=$(type -P -- "$PODMAN"); then
+    error "Required command not found: $PODMAN"
+    return 127
+  fi
+  [[ $podman_bin == /* ]] || podman_bin="$PWD/$podman_bin"
+  export PI_SANDBOX_WORK_PODMAN="$podman_bin"
+  PODMAN="$SCRIPT_DIR/work-local-podman.sh"
+  [[ $("$PODMAN" info --format '{{.Host.Security.Rootless}}') == true ]] || {
+    error 'Pi update requires local rootless Podman.'
+    return 1
+  }
+  lock_image_store || return $?
+
+  default_version=$(grep -m 1 '^ARG PI_VERSION=' "$SANDBOX_ROOT/images/agents/pi/Dockerfile") || {
+    error 'Could not read the Pi version default from the Dockerfile.'
+    return 1
+  }
+  default_version=${default_version#ARG PI_VERSION=}
+  active="localhost/pi-agent:$tag"
+  base="localhost/agent-sandbox-base:$tag"
+  previous=$(optional_image_id "$active") || return $?
+  if [[ -n $previous ]]; then
+    previous_version=$(pi_image_version "$previous") || return $?
+    printf 'Current %s: Pi %s (Dockerfile default: %s)\n' "$active" "${previous_version:-unknown}" "$default_version"
+  else
+    printf 'No existing %s (Dockerfile default: %s).\n' "$active" "$default_version"
+  fi
+
+  "$PODMAN" image exists "$base" || result=$?
+  case $result in
+    0) ;;
+    1) printf 'Base image not found; building %s first.\n' "$base"; build_base "$tag" || return $? ;;
+    *) return "$result" ;;
+  esac
+
+  scratch=$(mktemp -d) || return $?
+  trap 'if [[ -s $scratch/cid ]]; then "$PODMAN" rm --ignore --force --cidfile "$scratch/cid" >/dev/null; fi; rm -rf -- "$scratch"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  PI_VERSION="$version" build_pi "$base" '' --layers --pull=never --iidfile "$scratch/image" || return $?
+  candidate=$(<"$scratch/image") || return $?
+  candidate=${candidate#sha256:}
+  [[ $candidate =~ ^[0-9a-f]{64}$ ]] || { error 'Invalid Pi candidate image ID.'; return 1; }
+  verify_pi_candidate "$candidate" "$version" "$scratch" || return $?
+
+  snapshot="localhost/pi-agent-verified:$version-$candidate"
+  save_image_ref "$candidate" "$snapshot" || return $?
+  if [[ -n $previous && $previous != "$candidate" ]]; then
+    rollback="localhost/pi-agent-rollback:$previous"
+    save_image_ref "$previous" "$rollback" || return $?
+    printf 'Rollback image: %s\n' "$rollback"
+  fi
+  current=$(optional_image_id "$active") || return $?
+  [[ $current == "$previous" ]] || { error "Image tag changed during update: $active"; return 1; }
+  if [[ $current != "$candidate" ]]; then
+    "$PODMAN" tag "$candidate" "$active" || return $?
+  fi
+  if ! current=$(image_id "$active") || [[ $current != "$candidate" ]]; then
+    error "Activated image ID does not match the verified candidate: $active (expected $candidate, found ${current:-unknown})."
+    return 1
+  fi
+  printf 'Installed Pi %s as %s (%s; Dockerfile default: %s).\n' "$version" "$active" "$candidate" "$default_version"
+  if [[ $version != "$default_version" ]]; then
+    printf 'Installed version differs from the Dockerfile default; an unpinned build still uses %s.\n' "$default_version"
+  fi
+  printf 'Verified image: %s\n' "$snapshot"
+  export TAG="$tag"
+  # Do not let a caller's COMPOSE_PROJECT_NAME select a Work project.
+  COMPOSE_OPTIONS=(--podman-path "$PODMAN" -p pi-sandbox-build)
+  maybe_restart_updated_strict "$active" "$candidate" "$scratch"
+)
+
 cleanup() {
-  require_command "$PODMAN" || return $?
+  lock_image_store || return $?
   printf '%s\n' '=== Current images ==='
   "$PODMAN" images
   printf '%s\n' '=== Removing dangling images ==='
@@ -630,8 +853,8 @@ cleanup() {
 }
 
 validate_runtime() {
-  local workspace proxy_id agent_id result=0
-  workspace=$(active_workspace) || return 1
+  local workspace=${1:-} proxy_id agent_id result=0
+  [[ -n $workspace ]] || workspace=$(active_workspace) || return 1
   proxy_id=$(service_container_id "$workspace" proxy) || return 1
   agent_id=$(service_container_id "$workspace" agent) || return 1
   if [[ -z $proxy_id || -z $agent_id ]]; then
@@ -673,7 +896,7 @@ main() {
       ;;
     restart)
       workspace=$(active_workspace) || return 1
-      check_strict_workspace "$workspace" && compose "$workspace" down && compose "$workspace" up -d
+      restart_strict "$workspace"
       ;;
     recreate)
       workspace=$(active_workspace) || return 1
@@ -682,6 +905,7 @@ main() {
     build|rebuild|rebuild-no-cache)
       run_build "$action" "$@"
       ;;
+    update) update_pi "$@" ;;
     shell)
       workspace=$(active_workspace) || return 1
       if [[ $# -eq 0 ]]; then

@@ -30,7 +30,26 @@ sudo install -D -o root -g root -m 0644 work-ipv4.json /etc/pi-sandbox/work-ipv4
 
 The files and their ancestors must be root-owned, non-symlinked and not group/world writable. There is no daemon, sudoers entry or service to enable. Stop sessions before upgrading the launcher or changing networks. To uninstall, end sessions and remove only those two installed files; Pi state is not removed.
 
-[Optional shared Pi resources](../README.md#optional-shared-pi-resources) require upgrading the installed launcher from the reviewed checkout. Replace only the launcher through the trusted staging procedure above; leave the existing site network configuration in place. The normal rootless caller reads the marker, checks all running containers in its local rootless Podman store for writable aliases, and verifies the [effective kernel mount table](../README.md#optional-shared-pi-resources) before requesting the guard's egress lease. The privileged guard does not read the marker, inspect filesystem mounts or mount host files. Without the marker, the launcher still expects only the workspace bind and private Pi volume.
+To upgrade an existing installation for optional skills, replace only the launcher through the trusted staging procedure above; leave the site network configuration in place. Changes to the checkout alone do not update the installed launcher.
+
+## Work Online-only skills
+
+The presence of `~/.config/pi-sandbox/work-online-skills/` on the host opts all new Work Online sessions into one extra read-only, nonrecursive bind at `/home/dev/.agents/skills/owned/`. Pi discovers skills there natively. Neither the parent directory nor the chezmoi checkout is mounted. Strict and Offline Work do not mount this directory. The [shared-resources marker](../README.md#optional-shared-pi-resources) independently controls the two upstream collections and shared prompt in both Work modes.
+
+| Host directory | Shared marker | Expected Work Online data mounts |
+| --- | --- | --- |
+| Absent | Absent | Workspace and private Pi volume only |
+| Present | Absent | Base two plus the owned skill tree |
+| Absent | Present | Base two plus the three shared resources |
+| Present | Present | Base two plus all four read-only binds |
+
+Only an absent directory opts out. An empty, unreadable, symlinked or separately mounted source prevents startup. The same [resource checks](../README.md#optional-shared-pi-resources) apply, including at least one readable `SKILL.md`, no nested mounts, Git metadata, symlinks, hard-linked files or special files. Keep only reviewed skill content there: the entire tree is readable by Work Online. Stop Work Online sessions before changing it; these are live binds, not snapshots.
+
+The rootless caller checks the workspace and running containers in its local Podman store for writable aliases and verifies Podman metadata and the effective kernel mounts before allowing the requested command to run. The privileged guard does not read the resource paths or mount files.
+
+**M1 host acceptance:** The operator observed five data mounts before chezmoi adoption and six afterwards, including `owned:ro`, and used the central Finder successfully in the development workspace. See the [M1 acceptance record](skill-finder.md#m1-central-deployment-host-acceptance) for scope and limits.
+
+**Extended host checks after separate approval:** Check the combinations above in disposable workspaces, with sessions stopped between configuration changes. Compare `podman inspect` and `findmnt -no TARGET,OPTIONS -T /home/dev/.agents/skills/owned` with the expected mount and `ro` flag. Compare `stat -Lc '%d:%i'` on the source and target. Confirm native discovery from the owned path in two workspaces without local copies and repeat the [Finder checks](skill-finder-host-handoff.md#4-host-acceptance). Confirm Offline and Strict mounts are unchanged and removing the owned tree restores the previous Work Online layout.
 
 ## Site network boundary
 

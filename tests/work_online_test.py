@@ -355,13 +355,22 @@ class StartupTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
         self.marker = self.home / '.config/pi-sandbox/work-shared-resources'
+        self.owned = self.marker.parent / 'work-online-skills'
+        self.owned_target = '/home/dev/.agents/skills/owned'
+        self.owned_mount = dict(Type='bind', Source=str(self.owned), Destination=self.owned_target, RW=False)
         self.base = self.home / '.local/share/pi'
         self.shared = [(self.base / 'skills/karpathy-skills/skills', '/home/dev/.agents/skills/karpathy'),
                        (self.base / 'skills/mattpocock-skills/skills', '/home/dev/.agents/skills/mattpocock'),
                        (self.base / 'agent/APPEND_SYSTEM.md', '/home/dev/.pi/agent/APPEND_SYSTEM.md')]
 
+    def enable_owned_skills(self):
+        skill = self.owned / 'skill-finder'
+        skill.mkdir(parents=True)
+        (skill / 'SKILL.md').touch()
+        (skill / 'find.mjs').touch()
+
     def enable_shared_resources(self):
-        self.marker.parent.mkdir(parents=True)
+        self.marker.parent.mkdir(parents=True, exist_ok=True)
         self.marker.touch()
         for path, _ in self.shared[:2]:
             (path / 'example').mkdir(parents=True)
@@ -371,11 +380,14 @@ class StartupTests(unittest.TestCase):
 
     def launch(self, handshake='installed\nverified\n', inodes=('1', '1', '1', '1'),
                inspect_shared=(), extra_mounts=(), nested_mount=None, mount_drift=(),
-               effective_drift=None, running_mounts=(), workspace_alias=False, host_variant=False,
+               effective_drift=None, running_mounts=(), workspace_alias=None, host_variant=False,
                fresh_volume=False):
         cid = 'a' * 64
         running = {f'{i + 11:064x}': (str(12345 + i), raw) for i, raw in enumerate(running_mounts)}
         self.checked_running = []
+        binds = self.shared.copy() if self.marker.is_file() else []
+        if self.owned.is_dir():
+            binds.append((self.owned, self.owned_target))
         volume = 'pi-work-' + hashlib.sha256(os.fsencode(self.project)).hexdigest()[:24] + '-pi-state'
         states = iter(('initialized', 'initialized', 'running', 'running'))
         inodes = iter(inodes)
@@ -409,7 +421,7 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual([args[i + 1] for i, arg in enumerate(args) if arg == '--mount'],
                                  [f'type=bind,src={self.project},dst=/workspace,bind-nonrecursive'] + [
                     f'type=bind,src={source},dst={dest},ro,bind-nonrecursive'
-                    for source, dest in (self.shared if self.marker.is_file() else [])])
+                    for source, dest in binds])
                 return cid
             if action == 'container':
                 if args[-1] in running:
@@ -427,7 +439,9 @@ class StartupTests(unittest.TestCase):
                 self.assertIn('NoNewPrivs', args[3])
 
         mounts = [(self.project, '/workspace', 'rw')]
-        mounts += [(source, target, 'ro') for source, target in self.shared if source.exists() and self.marker.is_file()]
+        mounts += [(source, target, 'ro') for source, target in binds if source.exists()]
+        if effective_drift == 'owned-rw':
+            mounts[-1] = (self.owned, self.owned_target, 'rw')
         mounts.append((self.volume_path, '/home/dev/.pi', 'rw'))
         extra = {'workspace-extra': '/workspace/extra', 'unlisted': '/other',
                  'cpu-lookalike': '/sys/devices/system/cpu/cpu0/thermal_throttle/extra',
@@ -467,7 +481,7 @@ class StartupTests(unittest.TestCase):
             kernel_mounts.append(work.Mount('0:123', Path('/'), nested_mount, 'rw', 100000,
                                             work.covering_mount(nested_mount, kernel_mounts).id, 'tmpfs'))
         if workspace_alias:
-            device, root = work.locate(self.shared[0][0], kernel_mounts)
+            device, root = work.locate(workspace_alias, kernel_mounts)
             kernel_mounts.append(work.Mount(device, root, self.project, 'rw', 100001,
                                             work.covering_mount(self.project, kernel_mounts).id, 'ext4'))
         with patch.object(work, 'site_config', return_value=CONFIG), patch.object(work, 'run', side_effect=podman), \
@@ -504,8 +518,101 @@ class StartupTests(unittest.TestCase):
         self.marker.unlink()
         self.assertEqual(self.launch(), 0)
         with self.assertRaisesRegex(ValueError, 'Workspace overlaps'):
-            self.launch(workspace_alias=True)
+            self.launch(workspace_alias=self.shared[0][0])
         self.assertNotIn('create', self.steps)
+
+    def test_owned_skills_are_an_independent_online_only_opt_in(self):
+        self.enable_owned_skills()
+        # The owned tree is outside Pi state; there is no shared prompt to mount.
+        (self.volume_path / 'agent').symlink_to(self.project)
+        self.assertEqual(self.launch(inspect_shared=[self.owned_mount]), 0)
+        (self.volume_path / 'agent').unlink()
+        self.enable_shared_resources()
+        mounts = [dict(Type='bind', Source=str(source), Destination=target, RW=False)
+                  for source, target in self.shared]
+        self.assertEqual(self.launch(inspect_shared=[*mounts, self.owned_mount]), 0)
+        self.owned.rename(self.home / 'disabled')
+        self.assertEqual(self.launch(inspect_shared=mounts), 0)
+
+    def test_owned_directory_must_be_real_readable_and_contain_a_skill(self):
+        self.marker.parent.mkdir(parents=True)
+        for kind in ('file', 'dangling', 'symlink'):
+            if kind == 'file':
+                self.owned.touch()
+            else:
+                self.owned.symlink_to(self.project if kind == 'symlink' else self.home / 'absent')
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'Invalid Work Online skill directory'):
+                self.launch()
+            self.assertNotIn('create', self.steps)
+            self.owned.unlink()
+        self.owned.mkdir()
+        with self.assertRaisesRegex(ValueError, 'No readable SKILL.md'):
+            self.launch()
+        self.assertNotIn('create', self.steps)
+        self.enable_shared_resources()
+        with self.assertRaisesRegex(ValueError, 'No readable SKILL.md'):
+            self.launch()
+        self.assertNotIn('create', self.steps)
+
+    def test_owned_access_errors_do_not_become_opt_out(self):
+        self.enable_owned_skills()
+        original = Path.lstat
+
+        def lstat(path, *args, **kwargs):
+            if path == self.owned:
+                raise PermissionError(errno.EACCES, 'Permission denied', str(path))
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, 'lstat', lstat), self.assertRaises(PermissionError):
+            self.launch()
+        self.assertNotIn('create', self.steps)
+
+    def test_owned_skills_reject_unsafe_entries_and_mounts(self):
+        self.enable_owned_skills()
+        for path in (self.owned, self.owned / 'skill-finder'):
+            with self.subTest(mount=path), self.assertRaisesRegex(ValueError, 'Invalid Work Online|Nested mount'):
+                self.launch(nested_mount=path)
+            self.assertNotIn('create', self.steps)
+        for kind in ('.git', 'link', 'hardlink', 'fifo'):
+            path = self.owned / 'skill-finder' / kind
+            if kind == 'link':
+                path.symlink_to(self.project)
+            elif kind == 'hardlink':
+                path.hardlink_to(path.parent / 'find.mjs')
+            elif kind == 'fifo':
+                os.mkfifo(path)
+            else:
+                path.touch()
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'Invalid shared skill entry'):
+                self.launch()
+            self.assertNotIn('create', self.steps)
+            path.unlink()
+
+    def test_owned_aliases_block_startup_with_or_without_the_marker(self):
+        self.enable_owned_skills()
+        skill = self.owned / 'skill-finder'
+        alias = fixture['row'](2, skill, '/other', 'rw')
+        for marker in (False, True):
+            if marker:
+                self.enable_shared_resources()
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, 'Workspace overlaps'):
+                self.launch(workspace_alias=skill)
+            self.assertNotIn('create', self.steps)
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, 'Writable alias'):
+                self.launch(running_mounts=[(fixture['ROOT'] + '\n' + alias + '\n').encode()])
+            self.assertNotIn('create', self.steps)
+
+    def test_owned_mount_is_verified_before_running_the_user_command(self):
+        self.enable_owned_skills()
+        for reported in ([], [self.owned_mount | dict(RW=True)],
+                         [self.owned_mount | dict(Source=str(self.marker.parent))],
+                         [self.owned_mount | dict(Destination='/unexpected')]):
+            with self.subTest(reported=reported), self.assertRaisesRegex(ValueError, 'Unexpected mounts'):
+                self.launch(inspect_shared=reported)
+            self.assertNotIn('start', self.steps)
+        with self.assertRaisesRegex(ValueError, 'Unexpected effective Work mount.*skills/owned'):
+            self.launch(inspect_shared=[self.owned_mount], effective_drift='owned-rw')
+        self.assertEqual(len(self.commands), 1)  # Only the guard, never the requested command.
 
     def test_enabled_mounts_must_match_source_destination_type_and_mode(self):
         self.enable_shared_resources()
@@ -537,7 +644,7 @@ class StartupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Nested mount'):
             self.launch(nested_mount=skill / 'nested mount')
         with self.assertRaisesRegex(ValueError, 'Workspace overlaps'):
-            self.launch(workspace_alias=True)
+            self.launch(workspace_alias=skill)
         self.assertNotIn('create', self.steps)
         for name in ('.git', 'link', 'fifo', 'hardlink'):
             path = skill / name

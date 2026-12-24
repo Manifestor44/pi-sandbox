@@ -250,6 +250,8 @@ When the command exits, the wrapper removes the offline container but preserves 
 
 ### Optional shared Pi resources
 
+The marker and mount counts below cover resources shared by both Work modes. Independently, [Work Online-only skills](docs/work-online.md#work-online-only-skills) add one read-only mount when `~/.config/pi-sandbox/work-online-skills/` exists. The baseline checks below assume that directory is absent.
+
 Off by default. To enable them once for **both** Work modes, first [upgrade the installed Work Online launcher](docs/work-online.md#one-time-administrator-action-only-after-review-and-approval) if you use it, then create this marker on the host as your normal Podman user:
 
 ```bash
@@ -311,6 +313,7 @@ tests/sandbox_test.sh
 tests/entrypoint_test.sh
 tests/work_mode_test.sh  # uses mikefarah/yq and jq from the base image
 python3 -IB tests/work_online_test.py  # uses util-linux findmnt; no Podman or sudo
+node --test tests/skill_finder_test.mjs  # uses mikefarah/yq; no network
 ```
 
 Then run the host smoke test, which requires real Fish, Podman, and `podman-compose`:

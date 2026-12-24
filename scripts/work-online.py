@@ -429,17 +429,30 @@ def shared_marker(home):
     return marker
 
 
-def shared_work_resources(root, mounts):
+def shared_work_resources(root, mounts, *, online):
     home = Path.home().resolve(strict=True)
     marker = shared_marker(home)
     if marker is None:
         check_unshared_workspace(root, mounts, home)
-        return None, []
-    base = home / '.local/share/pi'
-    for path in (base, marker.parent):
-        require(overlap_path(root, path) is None, f'Work workspace overlaps shared-resource host path: {path}')
+        base, resources = None, []
+    else:
+        base = home / '.local/share/pi'
+        for path in (base, marker.parent):
+            require(overlap_path(root, path) is None, f'Work workspace overlaps shared-resource host path: {path}')
+        resources = resource_paths(base)
 
-    resources = resource_paths(base)
+    if online:
+        owned = home / '.config/pi-sandbox/work-online-skills'
+        try:
+            mode = owned.lstat().st_mode
+        except FileNotFoundError:
+            pass  # Only an absent directory opts out; dangling links are invalid.
+        else:
+            # Keep the tree inside the marker directory's existing alias protection.
+            require(stat.S_ISDIR(mode) and covering_mount(owned, mounts) == covering_mount(owned.parent, mounts),
+                    f'Invalid Work Online skill directory: {owned}')
+            resources.append((owned, '/home/dev/.agents/skills/owned'))
+
     for source, target in resources:
         require(not any(ch in str(source) for ch in ',:"\n\r') and os.access(source, os.R_OK)
                 and source.resolve(strict=True) == source, f'Missing, unreadable or symlinked Work resource: {source}')
@@ -463,7 +476,8 @@ def shared_work_resources(root, mounts):
                                 f'Invalid shared skill entry: {entry.path}')
                         has_skill |= entry.name == 'SKILL.md' and os.access(entry.path, os.R_OK)
         require(has_skill, f'No readable SKILL.md in Work resource: {source}')
-    check_workspace_aliases(root, mounts, [locate(p, mounts) for p in (base, marker.parent, *(s for s, _ in resources))])
+    if marker is not None:
+        check_workspace_aliases(root, mounts, [locate(p, mounts) for p in (base, marker.parent, *(s for s, _ in resources))])
     return base, resources
 
 
@@ -508,9 +522,9 @@ def mount_identity(path, mounts, mode):
         os.close(fd)
 
 
-def work_mount_plan(podman, workspace):
+def work_mount_plan(podman, workspace, *, online):
     mounts = host_mounts()
-    base, shared = shared_work_resources(workspace, mounts)
+    base, shared = shared_work_resources(workspace, mounts, online=online)
     plan = {'/workspace': mount_identity(workspace, mounts, 'rw')}
     for source, target in shared:
         plan[target] = mount_identity(source, mounts, 'ro')
@@ -521,10 +535,10 @@ def work_mount_plan(podman, workspace):
     return base, shared, plan
 
 
-def state_mount(podman, volume, shared):
+def state_mount(podman, volume, shared_prompt):
     path = Path(run(*podman, 'volume', 'inspect', '--format', '{{.Mountpoint}}', volume))
     require(path.is_absolute() and path.resolve(strict=True) == path, 'Invalid Work state volume mountpoint')
-    if shared:
+    if shared_prompt:
         for relative, kind in (('agent', stat.S_ISDIR), ('agent/APPEND_SYSTEM.md', stat.S_ISREG)):
             try:
                 mode = (path / relative).lstat().st_mode
@@ -598,7 +612,7 @@ def verify_work_mounts(podman, cid, expected, *, online):
 
 
 def session(podman, tmp, root, command):
-    _, shared, mount_plan = work_mount_plan(podman, root)
+    _, shared, mount_plan = work_mount_plan(podman, root, online=True)
     config = site_config()
     workspace_id = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
     volume = f'pi-work-{workspace_id}-pi-state'
@@ -619,7 +633,7 @@ def session(podman, tmp, root, command):
               '--volume', f'{volume}:/home/dev/.pi', *shared_args,
               '--entrypoint', '/bin/sleep', 'pi-agent:local', 'infinity')
     require(re.fullmatch('[0-9a-f]{64}', cid), 'Invalid container ID')
-    mount_plan[STATE_TARGET] = state_mount(podman, volume, shared)
+    mount_plan[STATE_TARGET] = state_mount(podman, volume, PROMPT_TARGET in mount_plan)
     run(*podman, 'init', cid)
 
     def identity(status):
@@ -680,7 +694,7 @@ def checkout_check(args):
     require(sys.flags.isolated and os.geteuid() != 0, 'Use rootless Python in isolated mode')
     match args:
         case ['--offline-plan', workspace, podman]:
-            base, _, plan = work_mount_plan([podman], Path(workspace))
+            base, _, plan = work_mount_plan([podman], Path(workspace), online=False)
             print(base or '')
             print(json.dumps(plan))
         case ['--offline-state', podman, volume, plan]:

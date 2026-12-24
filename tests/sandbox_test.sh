@@ -484,7 +484,10 @@ if "$BACKEND" workspace remove "$beta" >/dev/null 2>&1; then
   fail 'active workspace removal unexpectedly succeeded'
 fi
 
-printf '%s\n' 'test: offline Work is standalone and uses the canonical workspace and existing volume name'
+printf '%s\n' 'test: offline Work is standalone and ignores the Work Online skill directory'
+owned="$HOME/.config/pi-sandbox/work-online-skills"
+mkdir -p "$owned/example"
+touch "$owned/example/SKILL.md"
 canonical_alpha=$(realpath -e -- "$alpha")
 digest=$(printf '%s' "$canonical_alpha" | sha256sum)
 : > "$STUB_LOG"
@@ -502,6 +505,7 @@ assert_contains 'podman args=--remote=false exec -i 0123456789ab zsh' "$STUB_LOG
 assert_contains 'podman args=--remote=false rm -f 0123456789ab' "$STUB_LOG"
 assert_not_contains 'volume rm' "$STUB_LOG"
 assert_not_contains 'work.shared-resources.yml' "$STUB_LOG"
+assert_not_contains 'work-online-skills' "$STUB_LOG"
 
 printf '%s\n' 'test: offline Work opt-in adds only the three shared read-only mounts'
 marker="$HOME/.config/pi-sandbox/work-shared-resources"
@@ -519,6 +523,7 @@ assert_not_contains 'up --no-start' "$STUB_LOG"
 touch "$base/agent/APPEND_SYSTEM.md"
 STUB_SHARED_MOUNTS=1 "$BACKEND" work "$alpha" >/dev/null
 assert_contains "-f $REPO_ROOT/compose/work.shared-resources.yml" "$STUB_LOG"
+assert_not_contains 'work-online-skills' "$STUB_LOG"
 assert_contains 'podman args=--remote=false start' "$STUB_LOG"
 : > "$STUB_LOG"
 if STUB_SHARED_MOUNTS=1 STUB_WORK_NETWORK=pasta "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
@@ -593,6 +598,18 @@ if "$BACKEND" work "$alpha" >"$TEST_ROOT/rejected" 2>&1; then
 fi
 assert_contains 'Invalid Work shared-resource marker' "$TEST_ROOT/rejected"
 rm "$marker"
+printf '%s\n' 'test: Strict and Offline Work still protect the marker directory without opting in'
+for mode in work start; do
+  printf '%s\n' "$owned" > "$TEST_ROOT/overlapping-strict"
+  args=("$mode")
+  if [[ $mode == work ]]; then args+=("$owned"); fi
+  if PI_SANDBOX_ACTIVE_WORKSPACE_FILE="$TEST_ROOT/overlapping-strict" "$BACKEND" "${args[@]}" >"$TEST_ROOT/rejected" 2>&1; then
+    fail "$mode accepted a writable alias of the Work Online skill directory"
+  fi
+  assert_contains 'Workspace overlaps shared-resource' "$TEST_ROOT/rejected"
+done
+rm "$owned/example/SKILL.md"
+rmdir "$owned/example" "$owned"
 printf '%s\n' 'test: offline Work distinguishes an invalid marker path from opt-out'
 rmdir "$(dirname "$marker")"
 touch "$(dirname "$marker")"

@@ -59,6 +59,8 @@ For dynamic WAN hairpin paths, require a gateway rule that follows the current W
 
 ## Run and verify on the host
 
+For a persistent Pi dialogue with model tools disabled alongside a development instance, see the [CodeXCI M3 setup and acceptance record](codexci-dialog.md).
+
 Run from a trusted host shell as the **normal Podman user**. Do not prefix the launcher with `sudo`. Only its fixed guard process runs as root, not Podman or the requested command. The first test needs no Pi login and does not launch Pi:
 
 ```bash

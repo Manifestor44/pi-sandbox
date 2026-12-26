@@ -334,3 +334,5 @@ sandbox down
 This repository selectively ports upstream security and proxy fixes; it does not merge upstream Go scaffolding, templates, or multi-agent behavior. Review upstream changes against the proxy, firewall, CA installation, credential shim, and image-baked skill before importing them.
 
 Use the lightweight workflow in [docs/git-workflow.md](docs/git-workflow.md).
+
+See the [CodeXCI project handoff](docs/codexci-handoff.md) for the reviewed project snapshot and how to verify its freshness.
